@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Run a command inside the asciiwall dev container.
+#   ./dev cargo build --release
+#   ./dev               (interactive shell)
+set -euo pipefail
+cd "$(dirname "$0")"
+
+IMAGE=asciiwall-dev
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1 || [ docker/Dockerfile -nt .dev-stamp ]; then
+    docker build -t "$IMAGE" docker
+    touch .dev-stamp
+fi
+
+tty_flags=(-i)
+[ -t 0 ] && [ -t 1 ] && tty_flags=(-it)
+
+exec docker run --rm "${tty_flags[@]}" \
+    --user "$(id -u):$(id -g)" \
+    -v "$PWD:/work" -w /work \
+    -e CARGO_HOME=/work/.cargo-home \
+    -e HOME=/tmp \
+    -e TERM -e COLORTERM \
+    "$IMAGE" "${@:-bash}"

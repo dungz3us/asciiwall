@@ -1,0 +1,18 @@
+[package]
+name = "asciiwall"
+description = "Ultra-light animated ASCII wallpapers from images and videos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "asciiwall"
+path = "src/main.rs"
+
+[dependencies]
+asciiwall-core.workspace = true
+asciiwall-convert.workspace = true
+asciiwall-term.workspace = true
+anyhow.workspace = true
+clap.workspace = true

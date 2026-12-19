@@ -1,0 +1,12 @@
+[package]
+name = "asciiwall-term"
+description = "Play asciiwall .asc files in a truecolor terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+asciiwall-core.workspace = true
+anyhow.workspace = true
+crossterm.workspace = true
