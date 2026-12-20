@@ -42,11 +42,17 @@ asciiwall set clip.mp4         # the daemon picks it up within 2 seconds
 It restarts itself whenever the config file changes, and waits if no
 wallpaper is set yet.
 
-### Terminal UI
+### Desktop app and terminal UI
 
-`asciiwall-tui` is a separate binary: browse your wallpapers with a live
-preview, set one with Enter, tune the style with the arrow keys (saved as
-you go), and press `c` to convert a new video or image.
+`asciiwall-gui` is a desktop app: pick a wallpaper (double-click sets it),
+tune the style and auto-pause with sliders and checkboxes (saved as you
+go), and drop a video or image on the window to convert it. Its preview is
+drawn by the wallpaper renderer itself, so it shows the effects too; hover
+it to try the mouse glow.
+
+`asciiwall-tui` does the same in a terminal: browse your wallpapers with a
+live preview, set one with Enter, tune the style with the arrow keys, and
+press `c` to convert a new video or image.
 
 ### Style
 
@@ -141,6 +147,7 @@ asciiwall info clip.asc
 | `asciiwall-daemon` | GPU wallpaper renderer (wgpu; winit windows or wlr layer-shell) |
 | `asciiwall` | the command-line tool |
 | `asciiwall-tui` | terminal UI (separate binary) |
+| `asciiwall-gui` | desktop app (separate binary, egui) |
 | `gnome-extension/` | GNOME Shell extension, bundled into the binary |
 
 ## Roadmap
@@ -150,7 +157,7 @@ asciiwall info clip.asc
 3. ~~GPU renderer + effects (flicker, ripple, typing reveal, glitch, mouse interaction)~~
 4. ~~Auto-pause (covered by windows, battery)~~, audio
 5. Windows, then macOS
-6. Optional front-ends, shipped as separate builds: ~~TUI~~, GUI
+6. ~~Optional front-ends, shipped as separate builds: TUI, GUI~~
 
 ## Development
 
@@ -179,8 +186,8 @@ Builds come from two branches:
 
 Typical flow: merge `master` into `beta` to try a build, then `beta` into
 `stable` after bumping `[workspace.package] version`. Release binaries
-(`asciiwall`, `asciiwall-tui`, x86_64 Linux) are built in Ubuntu 22.04 and
-run on any distro with glibc 2.34 or newer.
+(`asciiwall`, `asciiwall-tui`, `asciiwall-gui`, x86_64 Linux) are built in Ubuntu 22.04 and
+run on any distro with glibc 2.35 or newer.
 
 ## License
 

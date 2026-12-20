@@ -5,7 +5,7 @@
 #             was already released (bump [workspace.package] version first)
 #
 # Binaries are built in Ubuntu 22.04 so they run on any distro with
-# glibc 2.34 or newer (what the build links against today).
+# glibc 2.35 or newer (what the build links against today; the GUI needs 2.35).
 name: Release
 
 on:
@@ -59,13 +59,13 @@ jobs:
           restore-keys: release-cargo-
 
       - name: Build
-        run: cargo build --release --locked --bin asciiwall --bin asciiwall-tui
+        run: cargo build --release --locked --bin asciiwall --bin asciiwall-tui --bin asciiwall-gui
 
       - name: Package
         run: |
           name=asciiwall-${{ steps.version.outputs.version }}-x86_64-linux
           mkdir -p "dist/$name"
-          cp target/release/asciiwall target/release/asciiwall-tui \
+          cp target/release/asciiwall target/release/asciiwall-tui target/release/asciiwall-gui \
              README.md LICENSE-APACHE LICENSE-MIT "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")

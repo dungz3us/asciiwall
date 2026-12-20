@@ -57,6 +57,19 @@ impl Player {
         self.style
     }
 
+    pub fn set_style(&mut self, style: Style) {
+        self.style = style.clamped();
+    }
+
+    /// Restarts the effects clock (replays the reveal); the video carries on.
+    pub fn restart_effects(&mut self, now: Instant) {
+        self.born = now;
+        self.ticks = 0;
+        if self.paused() {
+            self.paused_at = Some(now);
+        }
+    }
+
     /// Decodes frame 0 and starts both clocks.
     pub fn begin(&mut self) -> Result<&[u8]> {
         self.reader.rewind()?;

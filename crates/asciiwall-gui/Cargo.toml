@@ -1,0 +1,21 @@
+[package]
+name = "asciiwall-gui"
+description = "Desktop app for asciiwall: browse, preview, set and style wallpapers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "asciiwall-gui"
+path = "src/main.rs"
+
+[dependencies]
+asciiwall-core.workspace = true
+asciiwall-config.workspace = true
+asciiwall-convert.workspace = true
+asciiwall-daemon.workspace = true
+anyhow.workspace = true
+# OpenGL for the UI itself: egui-wgpu is on another wgpu major than the
+# renderer, and linking two wgpus would double the binary.
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard"] }

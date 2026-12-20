@@ -13,6 +13,7 @@
 pub mod atlas;
 #[cfg(target_os = "linux")]
 mod layer;
+pub mod offscreen;
 mod pause;
 pub mod player;
 pub mod render;
