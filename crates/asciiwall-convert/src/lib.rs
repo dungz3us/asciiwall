@@ -173,9 +173,17 @@ pub fn convert(
     cmd.args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+        // Captured, not inherited: a TUI calling us owns the terminal.
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| missing_tool(e, "ffmpeg"))?;
     let mut stdout = child.stdout.take().expect("piped stdout");
+    // Drained on its own thread so a chatty ffmpeg never blocks on a full pipe.
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let errors = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
 
     let header = Header {
         cols,
@@ -216,8 +224,17 @@ pub fn convert(
     }
 
     let status = child.wait()?;
+    let errors = errors.join().unwrap_or_default();
     if !status.success() {
-        bail!("ffmpeg failed while decoding {}", input.display());
+        let last = errors.lines().rev().find(|l| !l.trim().is_empty());
+        match last {
+            Some(line) => bail!(
+                "ffmpeg failed while decoding {}: {}",
+                input.display(),
+                line.trim()
+            ),
+            None => bail!("ffmpeg failed while decoding {}", input.display()),
+        }
     }
     ensure!(
         written > 0,

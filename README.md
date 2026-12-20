@@ -26,7 +26,8 @@ GNOME's lock screen shows the desktop background picture (blurred), not
 windows, so the daemon also renders one still of the wallpaper to
 `~/.local/share/asciiwall/lockscreen-*.png` and sets it as the GNOME
 background (`org.gnome.desktop.background picture-uri`, light and dark). It
-replaces whatever picture was set before.
+replaces whatever picture was set before; `asciiwall gnome lock-screen off`
+stops that (then pick a picture in Settings > Appearance).
 
 ### As a wallpaper (Sway, Hyprland, KDE Plasma, ...)
 

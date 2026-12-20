@@ -89,6 +89,10 @@ pub struct Config {
     /// When playback stops by itself; unset fields use [`Pause::default`].
     #[serde(default, skip_serializing_if = "PauseConfig::is_empty")]
     pub pause: PauseConfig,
+    /// GNOME: make a still of the wallpaper the desktop background picture,
+    /// which the lock screen shows. Unset = on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_screen: Option<bool>,
 }
 
 /// When the wallpaper stops animating (it keeps showing its current frame).

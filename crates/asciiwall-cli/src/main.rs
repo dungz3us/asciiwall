@@ -129,6 +129,13 @@ enum GnomeAction {
     Install,
     /// Disable and remove the GNOME Shell extension
     Uninstall,
+    /// Show the wallpaper on the lock screen, by making a still of it the
+    /// GNOME background picture (on by default)
+    LockScreen {
+        /// on or off; omit to show the setting
+        #[arg(value_parser = BoolishValueParser::new())]
+        enabled: Option<bool>,
+    },
 }
 
 #[derive(Args)]
@@ -422,7 +429,8 @@ fn main() -> Result<()> {
                 asciiwall_daemon::Mode::Layer
             } else {
                 // GNOME: the lock screen shows the background picture, not us.
-                if let Some(size) = monitors.iter().map(|m| (m.width, m.height)).max() {
+                let size = monitors.iter().map(|m| (m.width, m.height)).max();
+                if let Some(size) = size.filter(|_| config.lock_screen.unwrap_or(true)) {
                     let file = file.clone();
                     std::thread::spawn(move || {
                         if let Err(e) = lockscreen::update(&file, style, size) {
@@ -447,6 +455,20 @@ fn main() -> Result<()> {
         Command::Gnome {
             action: GnomeAction::Uninstall,
         } => gnome::uninstall()?,
+        Command::Gnome {
+            action: GnomeAction::LockScreen { enabled },
+        } => {
+            let mut config = Config::load()?;
+            if let Some(on) = enabled {
+                config.lock_screen = Some(on);
+                config.save()?;
+            }
+            if config.lock_screen.unwrap_or(true) {
+                println!("lock screen: shows the wallpaper");
+            } else {
+                println!("lock screen: left alone (pick a picture in Settings > Appearance)");
+            }
+        }
     }
     Ok(())
 }
