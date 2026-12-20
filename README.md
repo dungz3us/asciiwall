@@ -4,15 +4,107 @@ Ultra-light animated ASCII wallpapers. Feed it an image or a video; it turns
 every frame into colored characters once, then plays them back for almost no
 CPU.
 
-> Status: early. The converter and terminal player work; desktop wallpaper
-> backends are next (see the roadmap).
+> Status: early. Works as a wallpaper on GNOME (Wayland) and on compositors
+> with wlr layer-shell (Sway, Hyprland, KDE Plasma, river, labwc, ...).
 
 ## Usage
+
+### As a wallpaper (GNOME)
+
+```sh
+asciiwall gnome install        # once; then log out and back in
+asciiwall set clip.mp4         # converts and shows it (images and .asc files work too)
+asciiwall unset
+```
+
+The GNOME Shell extension (GNOME 47–50) starts `asciiwall daemon`, which
+draws one borderless window per monitor; the extension pins those windows
+below everything else (under the desktop icons, hidden from the overview and
+Alt+Tab). Changing the wallpaper or the monitor layout restarts the daemon.
+
+GNOME's lock screen shows the desktop background picture (blurred), not
+windows, so the daemon also renders one still of the wallpaper to
+`~/.local/share/asciiwall/lockscreen-*.png` and sets it as the GNOME
+background (`org.gnome.desktop.background picture-uri`, light and dark). It
+replaces whatever picture was set before.
+
+### As a wallpaper (Sway, Hyprland, KDE Plasma, ...)
+
+Start the daemon from your compositor's autostart; it puts a background
+layer on every output and follows outputs as they come and go:
+
+```sh
+exec asciiwall daemon          # e.g. in ~/.config/sway/config
+asciiwall set clip.mp4         # the daemon picks it up within 2 seconds
+```
+
+It restarts itself whenever the config file changes, and waits if no
+wallpaper is set yet.
+
+### Terminal UI
+
+`asciiwall-tui` is a separate binary: browse your wallpapers with a live
+preview, set one with Enter, tune the style with the arrow keys (saved as
+you go), and press `c` to convert a new video or image.
+
+### Style
+
+How cells are drawn is applied at render time, so changing it needs no
+re-conversion and takes effect immediately:
+
+```sh
+asciiwall style --background 0.3   # fill behind letters, fraction of their color (0 = black)
+asciiwall style --fade 0.5         # dark letters fade into that fill
+asciiwall style --bold-above 0.4   # bold letters for cells at least this bright (--no-bold to disable)
+asciiwall style --plain            # black background, regular letters, no effects
+asciiwall style --reset            # back to the defaults
+```
+
+Effects (all off by default; `--no-effects` turns them all off):
+
+```sh
+asciiwall style --flicker 0.3      # cells dim at random
+asciiwall style --ripple 0.2       # waves run out from the center
+asciiwall style --glitch 0.3       # rows jump sideways now and then
+asciiwall style --reveal 3         # type the picture in over 3 s at start
+asciiwall style --mouse 10         # letters glow and scramble around the pointer
+```
+
+Flicker, ripple and glitch redraw continuously, even on a still image (about
+30 fps), so they cost more than a plain still. The mouse effect only sees the
+pointer where the wallpaper is not covered: on GNOME with desktop icons
+enabled, the icons window sits on top and takes the pointer.
+
+The same flags work on `preview` and `snapshot` for a one-off try;
+`snapshot --at 2 --pointer 600,300` renders the effects as they look 2 s in
+with the mouse at that spot.
+
+### Auto-pause
+
+The wallpaper stops animating (and keeps its current frame, using no CPU)
+while windows cover every monitor, and while the computer runs on battery.
+It carries on from the same frame afterwards.
+
+```sh
+asciiwall auto-pause                     # show the settings
+asciiwall auto-pause --battery off       # keep playing on battery
+asciiwall auto-pause --covered off       # keep playing behind windows
+```
+
+A monitor counts as covered when one window fills its whole work area
+(maximized, fullscreen, or just that big). Detecting this needs the GNOME
+extension, so on other desktops only the battery rule applies for now;
+there, anything can pause the daemon by sending it `SIGUSR1` and resume it
+with `SIGUSR2`.
+
+### Converting and previewing
 
 ```sh
 asciiwall convert clip.mp4 -c 200 -t 30   # → clip.asc (200 columns, first 30 s)
 asciiwall convert photo.jpg                # stills work too
-asciiwall play clip.asc                    # preview in a truecolor terminal (q to quit)
+asciiwall play clip.asc                    # in a truecolor terminal (q to quit)
+asciiwall preview clip.asc                 # in a window, rendered like the wallpaper
+asciiwall snapshot clip.asc -o frame.ppm   # first frame as an image, no display needed
 asciiwall info clip.asc
 ```
 
@@ -27,9 +119,11 @@ asciiwall info clip.asc
 - **The `.asc` format.** Every frame is a grid of `(glyph, r, g, b)` cells,
   XORed with the previous frame and zstd-compressed, so unchanged cells cost
   almost nothing. See `crates/asciiwall-core`.
-- **Play cheaply.** Playback only decompresses and draws. The wallpaper
-  renderer will draw glyphs on the GPU from a font atlas, and shaders add the
-  effects.
+- **Play cheaply.** Each frame uploads a tiny texture (one texel per cell);
+  a single fragment shader draws every glyph from a font atlas rasterized at
+  the exact cell size, so text stays crisp. Still images draw once and sleep.
+- **Stay off the discrete GPU.** On Linux the daemon first tries Vulkan with
+  only integrated drivers, then any driver, then OpenGL.
 
 ## Layout
 
@@ -38,16 +132,20 @@ asciiwall info clip.asc
 | `asciiwall-core` | `.asc` reader/writer |
 | `asciiwall-convert` | image/video → `.asc` via the ffmpeg CLI |
 | `asciiwall-term` | terminal player |
+| `asciiwall-config` | config file, data paths and render style |
+| `asciiwall-daemon` | GPU wallpaper renderer (wgpu; winit windows or wlr layer-shell) |
 | `asciiwall` | the command-line tool |
+| `asciiwall-tui` | terminal UI (separate binary) |
+| `gnome-extension/` | GNOME Shell extension, bundled into the binary |
 
 ## Roadmap
 
 1. ~~Converter + terminal player~~
-2. Wallpaper on Linux: GNOME (via a small Shell extension) and wlroots/KDE (layer-shell)
-3. GPU renderer + effects (flicker, ripple, typing reveal, glitch, mouse interaction)
-4. Auto-pause (fullscreen apps, battery), multi-monitor, audio
+2. ~~Wallpaper on Linux: GNOME (via a small Shell extension), wlroots/KDE (layer-shell)~~
+3. ~~GPU renderer + effects (flicker, ripple, typing reveal, glitch, mouse interaction)~~
+4. ~~Auto-pause (covered by windows, battery)~~; covered detection outside GNOME; audio
 5. Windows, then macOS
-6. Optional TUI and GUI front-ends, shipped as separate builds
+6. Optional front-ends, shipped as separate builds: ~~TUI~~, GUI
 
 ## Development
 
@@ -63,6 +161,10 @@ The image uses the same Ubuntu release as the main dev machine, so
 `target/release/asciiwall` runs directly on the host.
 
 ## License
+
+The bundled DejaVu Sans Mono fonts (regular and bold) have their own
+permissive license, see
+`crates/asciiwall-daemon/assets/LICENSE-DejaVu.txt`.
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
 [MIT](LICENSE-MIT), at your option. Contributions are dual-licensed the same

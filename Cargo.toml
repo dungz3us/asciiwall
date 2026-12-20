@@ -10,12 +10,17 @@ repository = "https://github.com/dungz3us/asciiwall"
 
 [workspace.dependencies]
 asciiwall-core = { path = "crates/asciiwall-core" }
+asciiwall-config = { path = "crates/asciiwall-config" }
 asciiwall-convert = { path = "crates/asciiwall-convert" }
 asciiwall-term = { path = "crates/asciiwall-term" }
+asciiwall-daemon = { path = "crates/asciiwall-daemon" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 zstd = "0.13"
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+png = "0.18.1"
 
 [profile.release]
 lto = true

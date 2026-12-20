@@ -1,0 +1,12 @@
+[package]
+name = "asciiwall-config"
+description = "asciiwall's config file, data paths and render style"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+toml.workspace = true

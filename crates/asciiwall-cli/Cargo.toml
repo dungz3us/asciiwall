@@ -12,7 +12,10 @@ path = "src/main.rs"
 
 [dependencies]
 asciiwall-core.workspace = true
+asciiwall-config.workspace = true
 asciiwall-convert.workspace = true
 asciiwall-term.workspace = true
+asciiwall-daemon.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+png.workspace = true

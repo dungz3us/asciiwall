@@ -1,0 +1,817 @@
+//! asciiwall-tui: browse, preview, set and style wallpapers from the terminal.
+//!
+//! It only edits `config.toml` (and converts files into the data directory),
+//! exactly like the `asciiwall` CLI, so whatever runs the wallpaper picks the
+//! changes up the same way. The preview applies the tint, fade and bold of
+//! the current style; the animated effects only show on the desktop.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use asciiwall_config::{self as config, Config, Style as WallStyle, StyleConfig};
+use asciiwall_core::{CELL_BYTES, Header, Reader};
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph};
+use ratatui::{DefaultTerminal, Frame};
+
+/// Width of the converted grid for files converted from the TUI.
+const CONVERT_COLS: u16 = 200;
+/// Style edits are saved this long after the last key press, so holding an
+/// arrow key does not restart the wallpaper on every step.
+const SAVE_DELAY: Duration = Duration::from_millis(400);
+
+fn main() -> Result<()> {
+    let mut app = App::new()?;
+    let mut terminal = ratatui::init();
+    let result = app.run(&mut terminal);
+    ratatui::restore();
+    let saved = app.save_style_now();
+    result.and(saved)
+}
+
+/// One adjustable style setting.
+struct Field {
+    name: &'static str,
+    min: f32,
+    max: f32,
+    step: f32,
+    unit: &'static str,
+}
+
+const FIELDS: [Field; 8] = [
+    Field {
+        name: "background",
+        min: 0.0,
+        max: 1.0,
+        step: 0.05,
+        unit: "",
+    },
+    Field {
+        name: "fade",
+        min: 0.0,
+        max: 1.0,
+        step: 0.05,
+        unit: "",
+    },
+    Field {
+        name: "bold above",
+        min: 0.0,
+        max: 1.05,
+        step: 0.05,
+        unit: "",
+    },
+    Field {
+        name: "flicker",
+        min: 0.0,
+        max: 1.0,
+        step: 0.1,
+        unit: "",
+    },
+    Field {
+        name: "ripple",
+        min: 0.0,
+        max: 1.0,
+        step: 0.1,
+        unit: "",
+    },
+    Field {
+        name: "glitch",
+        min: 0.0,
+        max: 1.0,
+        step: 0.1,
+        unit: "",
+    },
+    Field {
+        name: "reveal",
+        min: 0.0,
+        max: 10.0,
+        step: 0.5,
+        unit: "s",
+    },
+    Field {
+        name: "mouse",
+        min: 0.0,
+        max: 40.0,
+        step: 2.0,
+        unit: "cells",
+    },
+];
+const BOLD_FIELD: usize = 2;
+
+fn slot(c: &mut StyleConfig, i: usize) -> &mut Option<f32> {
+    match i {
+        0 => &mut c.background,
+        1 => &mut c.fade,
+        2 => &mut c.bold_above,
+        3 => &mut c.flicker,
+        4 => &mut c.ripple,
+        5 => &mut c.glitch,
+        6 => &mut c.reveal,
+        _ => &mut c.mouse,
+    }
+}
+
+fn value(s: &WallStyle, i: usize) -> f32 {
+    [
+        s.background,
+        s.fade,
+        s.bold_above,
+        s.flicker,
+        s.ripple,
+        s.glitch,
+        s.reveal,
+        s.mouse,
+    ][i]
+}
+
+/// A wallpaper file on disk.
+struct Entry {
+    path: PathBuf,
+    name: String,
+    header: Option<Header>,
+    bytes: u64,
+}
+
+impl Entry {
+    fn load(path: PathBuf) -> Self {
+        let name = path.file_stem().map_or_else(
+            || path.display().to_string(),
+            |s| s.to_string_lossy().into(),
+        );
+        let header = Reader::open(&path).ok().map(|r| r.header().clone());
+        let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+        Entry {
+            path,
+            name,
+            header,
+            bytes,
+        }
+    }
+}
+
+/// Plays the selected file in the preview pane.
+struct Preview {
+    path: PathBuf,
+    reader: Reader,
+    glyphs: Vec<char>,
+    frame_time: Duration,
+    next: Instant,
+}
+
+impl Preview {
+    fn open(path: &Path) -> Result<Self> {
+        let mut reader = Reader::open(path)?;
+        reader.next_frame()?.context("file has no frames")?;
+        let header = reader.header();
+        Ok(Preview {
+            path: path.to_owned(),
+            glyphs: header.glyphs(),
+            frame_time: Duration::from_secs_f64(1.0 / header.fps().clamp(0.1, 240.0)),
+            next: Instant::now(),
+            reader,
+        })
+    }
+
+    fn animated(&self) -> bool {
+        self.reader.header().frame_count > 1
+    }
+
+    fn next_due(&self) -> Option<Instant> {
+        self.animated().then_some(self.next)
+    }
+
+    fn advance(&mut self, now: Instant) -> Result<()> {
+        if !self.animated() {
+            return Ok(());
+        }
+        if now.duration_since(self.next) > Duration::from_secs(1) {
+            self.next = now; // far behind: skip ahead instead of catching up
+        }
+        while now >= self.next {
+            if self.reader.next_frame()?.is_none() {
+                self.reader.rewind()?;
+                self.reader.next_frame()?;
+            }
+            self.next += self.frame_time;
+        }
+        Ok(())
+    }
+
+    /// Draws the frame scaled into `area`, centered, styled like the wallpaper.
+    fn draw(&self, buf: &mut Buffer, area: Rect, style: WallStyle) {
+        let h = self.reader.header();
+        let (cols, rows) = (h.cols as usize, h.rows as usize);
+        if area.width == 0 || area.height == 0 || cols == 0 || rows == 0 {
+            return;
+        }
+        let scale = (area.width as f32 / cols as f32).min(area.height as f32 / rows as f32);
+        let w = ((cols as f32 * scale).round() as u16).clamp(1, area.width);
+        let ht = ((rows as f32 * scale).round() as u16).clamp(1, area.height);
+        let (ox, oy) = (
+            area.x + (area.width - w) / 2,
+            area.y + (area.height - ht) / 2,
+        );
+        let frame = self.reader.frame();
+        let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        for y in 0..ht {
+            let row = (((y as f32 + 0.5) / scale) as usize).min(rows - 1);
+            for x in 0..w {
+                let col = (((x as f32 + 0.5) / scale) as usize).min(cols - 1);
+                let i = (row * cols + col) * CELL_BYTES;
+                let [glyph, r, g, b] = [frame[i], frame[i + 1], frame[i + 2], frame[i + 3]];
+                let rgb = [r, g, b].map(|v| v as f32 / 255.0);
+                let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                let back = rgb.map(|v| v * style.background);
+                let opacity = 1.0 - style.fade * (1.0 - luma);
+                let fore = [0, 1, 2].map(|c| mix(back[c], rgb[c], opacity));
+                let to_color = |c: [f32; 3]| {
+                    let [r, g, b] = c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                    Color::Rgb(r, g, b)
+                };
+                let mut cell_style = Style::new().fg(to_color(fore)).bg(to_color(back));
+                if luma >= style.bold_above {
+                    cell_style = cell_style.add_modifier(Modifier::BOLD);
+                }
+                let ch = self.glyphs.get(glyph as usize).copied().unwrap_or(' ');
+                buf[(ox + x, oy + y)].set_char(ch).set_style(cell_style);
+            }
+        }
+    }
+}
+
+/// A conversion running on a background thread.
+struct Job {
+    name: String,
+    frames: Arc<AtomicU32>,
+    done: mpsc::Receiver<Result<PathBuf>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Files,
+    Style,
+}
+
+struct App {
+    entries: Vec<Entry>,
+    list: ListState,
+    preview: Option<Preview>,
+    /// The `[style]` table as saved, with the user's edits.
+    style: StyleConfig,
+    field: usize,
+    focus: Focus,
+    /// The configured wallpaper, to mark it in the list.
+    current: Option<PathBuf>,
+    /// Text being typed for "convert", when the prompt is open.
+    input: Option<String>,
+    job: Option<Job>,
+    save_at: Option<Instant>,
+    status: Option<(String, bool)>,
+}
+
+impl App {
+    fn new() -> Result<Self> {
+        let config = Config::load()?;
+        let mut app = App {
+            entries: Vec::new(),
+            list: ListState::default(),
+            preview: None,
+            style: config.style,
+            field: 0,
+            focus: Focus::Files,
+            current: config.wallpaper,
+            input: None,
+            job: None,
+            save_at: None,
+            status: None,
+        };
+        app.rescan(app.current.clone());
+        Ok(app)
+    }
+
+    /// Lists the data directory (plus the current wallpaper, wherever it is)
+    /// and selects `select` if present.
+    fn rescan(&mut self, select: Option<PathBuf>) {
+        let mut paths: Vec<PathBuf> = config::data_dir()
+            .ok()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("asc")))
+            .collect();
+        if let Some(cur) = &self.current
+            && cur.exists()
+            && !paths.contains(cur)
+        {
+            paths.push(cur.clone());
+        }
+        paths.sort();
+        self.entries = paths.into_iter().map(Entry::load).collect();
+        let index = select
+            .and_then(|s| self.entries.iter().position(|e| e.path == s))
+            .or(self.list.selected())
+            .unwrap_or(0)
+            .min(self.entries.len().saturating_sub(1));
+        self.select(index);
+    }
+
+    fn select(&mut self, index: usize) {
+        if self.entries.is_empty() {
+            self.list.select(None);
+            self.preview = None;
+            return;
+        }
+        self.list.select(Some(index));
+        let path = &self.entries[index].path;
+        if self.preview.as_ref().is_some_and(|p| &p.path == path) {
+            return;
+        }
+        self.preview = match Preview::open(path) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                self.error(format!("{}: {e:#}", path.display()));
+                None
+            }
+        };
+    }
+
+    fn info(&mut self, msg: impl Into<String>) {
+        self.status = Some((msg.into(), false));
+    }
+
+    fn error(&mut self, msg: impl Into<String>) {
+        self.status = Some((msg.into(), true));
+    }
+
+    fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        loop {
+            terminal.draw(|f| self.draw(f))?;
+            let now = Instant::now();
+            let mut wait = Duration::from_millis(500);
+            if let Some(due) = self.preview.as_ref().and_then(Preview::next_due) {
+                wait = wait.min(due.saturating_duration_since(now));
+            }
+            if self.job.is_some() || self.save_at.is_some() {
+                wait = wait.min(Duration::from_millis(100));
+            }
+            if event::poll(wait)?
+                && let Event::Key(key) = event::read()?
+                && key.kind == KeyEventKind::Press
+                && self.key(key)
+            {
+                return Ok(());
+            }
+            self.tick(Instant::now());
+        }
+    }
+
+    fn tick(&mut self, now: Instant) {
+        if let Some(p) = self.preview.as_mut()
+            && let Err(e) = p.advance(now)
+        {
+            self.preview = None;
+            self.error(format!("preview stopped: {e:#}"));
+        }
+        if self.save_at.is_some_and(|t| now >= t)
+            && let Err(e) = self.save_style_now()
+        {
+            self.error(format!("saving the style: {e:#}"));
+        }
+        if let Some(job) = &self.job {
+            match job.done.try_recv() {
+                Ok(Ok(path)) => {
+                    let name = job.name.clone();
+                    self.job = None;
+                    self.rescan(Some(path));
+                    self.info(format!("converted {name}; Enter sets it as wallpaper"));
+                }
+                Ok(Err(e)) => {
+                    self.job = None;
+                    self.error(format!("conversion failed: {e:#}"));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.job = None;
+                    self.error("conversion stopped unexpectedly");
+                }
+            }
+        }
+    }
+
+    /// Handles a key; returns true to quit.
+    fn key(&mut self, key: KeyEvent) -> bool {
+        if let Some(text) = self.input.as_mut() {
+            match key.code {
+                KeyCode::Esc => self.input = None,
+                KeyCode::Enter => {
+                    let text = self.input.take().unwrap_or_default();
+                    self.start_convert(text.trim());
+                }
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                KeyCode::Char(c) => text.push(c),
+                _ => {}
+            }
+            return false;
+        }
+
+        let ctrl_c =
+            key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return true,
+            _ if ctrl_c => return true,
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.focus = match self.focus {
+                    Focus::Files => Focus::Style,
+                    Focus::Style => Focus::Files,
+                };
+            }
+            KeyCode::Char('c') => {
+                if self.job.is_some() {
+                    self.error("a conversion is already running");
+                } else {
+                    self.input = Some(String::new());
+                }
+            }
+            KeyCode::Char('u') => self.set_wallpaper(None),
+            KeyCode::Char('r') => {
+                self.rescan(None);
+                self.info("list refreshed");
+            }
+            _ => match self.focus {
+                Focus::Files => self.files_key(key.code),
+                Focus::Style => self.style_key(key.code),
+            },
+        }
+        false
+    }
+
+    fn files_key(&mut self, code: KeyCode) {
+        let n = self.entries.len();
+        let i = self.list.selected().unwrap_or(0);
+        match code {
+            KeyCode::Up | KeyCode::Char('k') if n > 0 => self.select((i + n - 1) % n),
+            KeyCode::Down | KeyCode::Char('j') if n > 0 => self.select((i + 1) % n),
+            KeyCode::Enter => {
+                if let Some(e) = self.list.selected().and_then(|i| self.entries.get(i)) {
+                    let path = e.path.clone();
+                    self.set_wallpaper(Some(path));
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') => self.focus = Focus::Style,
+            _ => {}
+        }
+    }
+
+    fn style_key(&mut self, code: KeyCode) {
+        let n = FIELDS.len();
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.field = (self.field + n - 1) % n,
+            KeyCode::Down | KeyCode::Char('j') => self.field = (self.field + 1) % n,
+            KeyCode::Left | KeyCode::Char('h') => self.nudge(-1.0),
+            KeyCode::Right | KeyCode::Char('l') => self.nudge(1.0),
+            KeyCode::Char('d') => {
+                *slot(&mut self.style, self.field) = None;
+                self.save_at = Some(Instant::now() + SAVE_DELAY);
+            }
+            _ => {}
+        }
+    }
+
+    fn nudge(&mut self, dir: f32) {
+        let f = &FIELDS[self.field];
+        let current = value(&self.style.resolve(), self.field).min(f.max);
+        let mut v = ((current + dir * f.step) / f.step).round() * f.step;
+        v = v.clamp(f.min, f.max);
+        if self.field == BOLD_FIELD && v > 1.0 {
+            v = WallStyle::PLAIN.bold_above; // "never"
+        }
+        *slot(&mut self.style, self.field) = Some(v);
+        self.save_at = Some(Instant::now() + SAVE_DELAY);
+    }
+
+    fn save_style_now(&mut self) -> Result<()> {
+        if self.save_at.take().is_none() {
+            return Ok(());
+        }
+        let mut config = Config::load()?;
+        config.style = self.style;
+        config.save()
+    }
+
+    fn set_wallpaper(&mut self, path: Option<PathBuf>) {
+        let result = (|| -> Result<()> {
+            let mut config = Config::load()?;
+            config.wallpaper = match &path {
+                Some(p) => Some(p.canonicalize()?),
+                None => None,
+            };
+            config.save()
+        })();
+        match (result, path) {
+            (Err(e), _) => self.error(format!("{e:#}")),
+            (Ok(()), Some(p)) => {
+                self.current = p.canonicalize().ok();
+                self.info("wallpaper set; the desktop updates in a moment");
+            }
+            (Ok(()), None) => {
+                self.current = None;
+                self.info("wallpaper removed");
+            }
+        }
+    }
+
+    fn start_convert(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let input = match text.strip_prefix("~/") {
+            Some(rest) => std::env::var_os("HOME")
+                .map_or_else(|| PathBuf::from(text), |h| PathBuf::from(h).join(rest)),
+            None => PathBuf::from(text),
+        };
+        if !input.is_file() {
+            self.error(format!("{} is not a file", input.display()));
+            return;
+        }
+        let name = input
+            .file_name()
+            .map_or_else(|| text.to_string(), |n| n.to_string_lossy().into());
+        let frames = Arc::new(AtomicU32::new(0));
+        let (tx, done) = mpsc::channel();
+        let counter = frames.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<PathBuf> {
+                let dir = config::data_dir()?;
+                std::fs::create_dir_all(&dir)?;
+                let stem = input.file_stem().context("input has no file name")?;
+                let output = dir.join(stem).with_extension("asc");
+                let opts = asciiwall_convert::Options {
+                    cols: CONVERT_COLS,
+                    ..Default::default()
+                };
+                asciiwall_convert::convert(&input, &output, &opts, |n| {
+                    counter.store(n, Ordering::Relaxed)
+                })?;
+                Ok(output)
+            })();
+            let _ = tx.send(result);
+        });
+        self.job = Some(Job { name, frames, done });
+        self.status = None;
+    }
+
+    // ---- drawing ----
+
+    fn draw(&mut self, f: &mut Frame) {
+        let [main, bottom] =
+            Layout::vertical([Constraint::Min(5), Constraint::Length(1)]).areas(f.area());
+        let [left, right] =
+            Layout::horizontal([Constraint::Length(38), Constraint::Min(20)]).areas(main);
+        let [files, style] = Layout::vertical([
+            Constraint::Min(4),
+            Constraint::Length(FIELDS.len() as u16 + 2),
+        ])
+        .areas(left);
+
+        self.draw_files(f, files);
+        self.draw_style(f, style);
+        self.draw_preview(f, right);
+        self.draw_bottom(f, bottom);
+    }
+
+    fn block(&self, title: &str, focused: bool) -> Block<'static> {
+        let color = if focused {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        };
+        Block::bordered()
+            .title(format!(" {title} "))
+            .border_style(Style::new().fg(color))
+    }
+
+    fn draw_files(&mut self, f: &mut Frame, area: Rect) {
+        let items: Vec<ListItem> = self
+            .entries
+            .iter()
+            .map(|e| {
+                let active = self.current.as_ref() == Some(&e.path);
+                let mark = if active {
+                    Span::styled("● ", Style::new().fg(Color::Green))
+                } else {
+                    Span::raw("  ")
+                };
+                let name = if e.header.is_some() {
+                    Span::raw(e.name.clone())
+                } else {
+                    Span::styled(
+                        format!("{} (unreadable)", e.name),
+                        Style::new().fg(Color::Red),
+                    )
+                };
+                ListItem::new(Line::from(vec![mark, name]))
+            })
+            .collect();
+        let empty = items.is_empty();
+        let list = List::new(items)
+            .block(self.block("Wallpapers", self.focus == Focus::Files))
+            .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+            .highlight_symbol("▶");
+        f.render_stateful_widget(list, area, &mut self.list);
+        if empty {
+            let hint = Paragraph::new("No wallpapers yet.\nPress c to convert a\nvideo or image.")
+                .style(Style::new().fg(Color::DarkGray));
+            f.render_widget(hint, area.inner(ratatui::layout::Margin::new(2, 1)));
+        }
+    }
+
+    fn draw_style(&self, f: &mut Frame, area: Rect) {
+        let focused = self.focus == Focus::Style;
+        let resolved = self.style.resolve();
+        let lines: Vec<Line> = FIELDS
+            .iter()
+            .enumerate()
+            .map(|(i, field)| {
+                let v = value(&resolved, i);
+                let text = if i == BOLD_FIELD && v > 1.0 {
+                    "never".to_string()
+                } else if v <= 0.0 && i >= 3 {
+                    "off".to_string()
+                } else if field.unit.is_empty() {
+                    format!("{v:.2}")
+                } else {
+                    format!("{v:.1} {}", field.unit)
+                };
+                let filled = ((v.min(field.max) / field.max) * 8.0).round() as usize;
+                let bar = format!(
+                    "{}{}",
+                    "█".repeat(filled.min(8)),
+                    "░".repeat(8 - filled.min(8))
+                );
+                let mut copy = self.style;
+                let custom = slot(&mut copy, i).is_some();
+                let name_style = if focused && i == self.field {
+                    Style::new().add_modifier(Modifier::REVERSED)
+                } else {
+                    Style::new()
+                };
+                Line::from(vec![
+                    Span::styled(format!("{:<11}", field.name), name_style),
+                    Span::raw(" "),
+                    Span::styled(bar, Style::new().fg(Color::Cyan)),
+                    Span::raw(" "),
+                    Span::styled(
+                        text,
+                        if custom {
+                            Style::new()
+                        } else {
+                            Style::new().fg(Color::DarkGray)
+                        },
+                    ),
+                ])
+            })
+            .collect();
+        f.render_widget(
+            Paragraph::new(lines).block(self.block("Style", focused)),
+            area,
+        );
+    }
+
+    fn draw_preview(&self, f: &mut Frame, area: Rect) {
+        let selected = self.list.selected().and_then(|i| self.entries.get(i));
+        let title = match selected {
+            Some(e) => match &e.header {
+                Some(h) => format!(
+                    "{} · {}×{} · {} frame{} · {:.0} fps · {}",
+                    e.name,
+                    h.cols,
+                    h.rows,
+                    h.frame_count,
+                    if h.frame_count == 1 { "" } else { "s" },
+                    h.fps(),
+                    human_size(e.bytes)
+                ),
+                None => e.name.clone(),
+            },
+            None => "Preview".into(),
+        };
+        let block = self.block(&title, false);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if let Some(p) = &self.preview {
+            p.draw(f.buffer_mut(), inner, self.style.resolve());
+        }
+    }
+
+    fn draw_bottom(&self, f: &mut Frame, area: Rect) {
+        let line = if let Some(text) = &self.input {
+            Line::from(vec![
+                Span::styled(" Convert file: ", Style::new().fg(Color::Cyan)),
+                Span::raw(text.clone()),
+                Span::styled("█", Style::new().fg(Color::Cyan)),
+                Span::styled(
+                    "   Enter start · Esc cancel",
+                    Style::new().fg(Color::DarkGray),
+                ),
+            ])
+        } else if let Some(job) = &self.job {
+            Line::from(Span::styled(
+                format!(
+                    " converting {}… {} frames",
+                    job.name,
+                    job.frames.load(Ordering::Relaxed)
+                ),
+                Style::new().fg(Color::Yellow),
+            ))
+        } else if let Some((msg, err)) = &self.status {
+            let color = if *err { Color::Red } else { Color::Green };
+            Line::from(Span::styled(format!(" {msg}"), Style::new().fg(color)))
+        } else {
+            let help = match self.focus {
+                Focus::Files => {
+                    " ↑↓ choose · Enter set wallpaper · u unset · c convert · r refresh · Tab style · q quit"
+                }
+                Focus::Style => {
+                    " ↑↓ setting · ←→ adjust · d default · Tab files · c convert · q quit"
+                }
+            };
+            Line::from(Span::styled(help, Style::new().fg(Color::DarkGray)))
+        };
+        f.render_widget(Paragraph::new(line), area);
+    }
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut v = bytes as f64;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_match_style_slots() {
+        let mut c = StyleConfig::default();
+        for i in 0..FIELDS.len() {
+            *slot(&mut c, i) = Some(0.1 * (i + 1) as f32);
+        }
+        let s = c.resolve();
+        for i in 0..FIELDS.len() {
+            assert!(
+                (value(&s, i) - 0.1 * (i + 1) as f32).abs() < 1e-6,
+                "field {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn preview_draws_into_area() {
+        let dir = std::env::temp_dir().join(format!("asciiwall-tui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.asc");
+        let header = Header {
+            cols: 4,
+            rows: 2,
+            fps_num: 1,
+            fps_den: 1,
+            frame_count: 0,
+            charset: " #".into(),
+        };
+        let mut w = asciiwall_core::Writer::create(&path, header, 1).unwrap();
+        w.push(&[1, 255, 255, 255].repeat(8)).unwrap();
+        w.finish().unwrap();
+
+        let p = Preview::open(&path).unwrap();
+        let area = Rect::new(0, 0, 8, 4);
+        let mut buf = Buffer::empty(area);
+        p.draw(&mut buf, area, WallStyle::default());
+        assert_eq!(buf[(0, 0)].symbol(), "#");
+        assert!(
+            buf[(0, 0)].modifier.contains(Modifier::BOLD),
+            "white is bold"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+}

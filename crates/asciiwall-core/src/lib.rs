@@ -234,6 +234,11 @@ impl Reader {
         self.index
     }
 
+    /// The most recently decoded frame (all zeros before the first one).
+    pub fn frame(&self) -> &[u8] {
+        &self.frame
+    }
+
     /// Decodes the next frame. Returns `None` at the end of the file.
     pub fn next_frame(&mut self) -> Result<Option<&[u8]>> {
         if self.index >= self.header.frame_count {

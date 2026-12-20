@@ -1,0 +1,18 @@
+[package]
+name = "asciiwall-tui"
+description = "Terminal UI for asciiwall: browse, preview, set and style wallpapers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "asciiwall-tui"
+path = "src/main.rs"
+
+[dependencies]
+asciiwall-core.workspace = true
+asciiwall-config.workspace = true
+asciiwall-convert.workspace = true
+anyhow.workspace = true
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }

@@ -1,0 +1,31 @@
+[package]
+name = "asciiwall-daemon"
+description = "GPU wallpaper renderer for asciiwall .asc files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+asciiwall-core.workspace = true
+asciiwall-config.workspace = true
+anyhow.workspace = true
+# No client-side decorations: wallpaper windows are borderless.
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
+wgpu = "31.0.1"
+pollster = "1.0.3"
+fontdue = "0.9.5"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4.6"
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in"] }
+
+# wlr layer-shell backend. Same versions winit already pulls in.
+[target.'cfg(target_os = "linux")'.dependencies]
+smithay-client-toolkit = { version = "0.19.2", default-features = false, features = ["calloop"] }
+wayland-client = "0.31.15"
+# client_system: wgpu needs the libwayland wl_display pointer.
+wayland-backend = { version = "0.3.17", features = ["client_system"] }
+raw-window-handle = "0.6.2"

@@ -1,11 +1,17 @@
+mod gnome;
+mod lockscreen;
+
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use asciiwall_convert::Options;
-use asciiwall_core::{DEFAULT_CHARSET, Reader};
-use clap::{Parser, Subcommand};
+use asciiwall_core::{DEFAULT_CHARSET, Header, Reader};
+use clap::builder::BoolishValueParser;
+use clap::{Args, Parser, Subcommand};
+
+use asciiwall_config::{self as config, Config, Pause, Style, StyleConfig};
 
 #[derive(Parser)]
 #[command(
@@ -23,38 +29,43 @@ enum Command {
     /// Convert an image or video into an .asc file
     Convert {
         input: PathBuf,
-        /// Output file [default: <input>.asc]
+        /// Output file [default: <input name>.asc]
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Width in characters
         #[arg(short, long, default_value_t = 160)]
         cols: u16,
-        /// Height in characters [default: from the source aspect ratio]
-        #[arg(short, long)]
-        rows: Option<u16>,
-        /// Frame rate [default: the source's, at most --max-fps]
-        #[arg(long)]
-        fps: Option<f64>,
-        #[arg(long, default_value_t = 30.0)]
-        max_fps: f64,
-        /// Glyphs from darkest to brightest
-        #[arg(long, default_value = DEFAULT_CHARSET)]
-        charset: String,
-        /// Bright glyphs for dark pixels (light backgrounds)
-        #[arg(long)]
-        invert: bool,
-        /// Bits per color channel, 1-8 (fewer = smaller file)
-        #[arg(long, default_value_t = 6)]
-        color_bits: u8,
-        /// Width/height of one character cell
-        #[arg(long, default_value_t = 0.5)]
-        cell_aspect: f64,
-        /// Only convert the first N seconds
-        #[arg(short = 't', long)]
-        max_seconds: Option<f64>,
-        /// zstd compression level, 1-22
-        #[arg(long, default_value_t = 12)]
-        level: i32,
+        #[command(flatten)]
+        convert: ConvertArgs,
+    },
+    /// Set the desktop wallpaper (converts images and videos first)
+    Set {
+        /// An image, a video or an .asc file
+        input: PathBuf,
+        /// Width in characters when converting
+        #[arg(short, long, default_value_t = 200)]
+        cols: u16,
+        #[command(flatten)]
+        convert: ConvertArgs,
+    },
+    /// Remove the desktop wallpaper
+    Unset,
+    /// Change how the wallpaper is drawn (saved; applies immediately)
+    Style {
+        #[command(flatten)]
+        style: StyleArgs,
+        /// Forget all style settings and use the defaults
+        #[arg(long, conflicts_with = "plain")]
+        reset: bool,
+    },
+    /// Choose when the wallpaper pauses by itself (saved; applies immediately)
+    AutoPause {
+        /// Pause while windows cover every monitor (GNOME): on or off
+        #[arg(long, value_parser = BoolishValueParser::new())]
+        covered: Option<bool>,
+        /// Pause while running on battery: on or off
+        #[arg(long, value_parser = BoolishValueParser::new())]
+        battery: Option<bool>,
     },
     /// Play an .asc file in the terminal (q or Esc to quit)
     Play {
@@ -66,8 +77,227 @@ enum Command {
         #[arg(long)]
         fps: Option<f64>,
     },
+    /// Show an .asc file in a window, rendered like the wallpaper
+    Preview {
+        file: PathBuf,
+        #[arg(long)]
+        fps: Option<f64>,
+        #[command(flatten)]
+        style: StyleArgs,
+    },
+    /// Render the first frame of an .asc file to a PPM image
+    Snapshot {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Image size, WIDTHxHEIGHT
+        #[arg(long, default_value = "1920x1080", value_parser = parse_size)]
+        size: (u32, u32),
+        /// Render the moment this many seconds after the start
+        #[arg(long, default_value_t = 0.0)]
+        at: f32,
+        /// Draw as if the mouse were at X,Y (pixels), to try --mouse
+        #[arg(long, value_parser = parse_point)]
+        pointer: Option<(f32, f32)>,
+        #[command(flatten)]
+        style: StyleArgs,
+    },
     /// Show information about an .asc file
     Info { file: PathBuf },
+    /// Run the wallpaper renderer. Without --monitor it draws on every output
+    /// itself (Sway, Hyprland, KDE Plasma, ... via wlr layer-shell); start it
+    /// from your compositor's autostart
+    Daemon {
+        /// Wallpaper window for a monitor: INDEX:WIDTHxHEIGHT (repeatable;
+        /// used by the GNOME extension)
+        #[arg(long = "monitor", value_parser = parse_monitor)]
+        monitors: Vec<asciiwall_daemon::Output>,
+        /// Show this file instead of the configured wallpaper
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Manage the GNOME Shell integration
+    Gnome {
+        #[command(subcommand)]
+        action: GnomeAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum GnomeAction {
+    /// Install and enable the GNOME Shell extension
+    Install,
+    /// Disable and remove the GNOME Shell extension
+    Uninstall,
+}
+
+#[derive(Args)]
+struct ConvertArgs {
+    /// Height in characters [default: from the source aspect ratio]
+    #[arg(short, long)]
+    rows: Option<u16>,
+    /// Frame rate [default: the source's, at most --max-fps]
+    #[arg(long)]
+    fps: Option<f64>,
+    #[arg(long, default_value_t = 30.0)]
+    max_fps: f64,
+    /// Glyphs from darkest to brightest
+    #[arg(long, default_value = DEFAULT_CHARSET)]
+    charset: String,
+    /// Bright glyphs for dark pixels (light backgrounds)
+    #[arg(long)]
+    invert: bool,
+    /// Bits per color channel, 1-8 (fewer = smaller file)
+    #[arg(long, default_value_t = 6)]
+    color_bits: u8,
+    /// Width/height of one character cell
+    #[arg(long, default_value_t = 0.5)]
+    cell_aspect: f64,
+    /// Only convert the first N seconds
+    #[arg(short = 't', long)]
+    max_seconds: Option<f64>,
+    /// zstd compression level, 1-22
+    #[arg(long, default_value_t = 12)]
+    level: i32,
+}
+
+/// Overrides for the configured style.
+#[derive(Args)]
+struct StyleArgs {
+    /// Fill behind each letter, as a fraction of its color (0 = black, 1 = solid)
+    #[arg(long, value_parser = parse_fraction)]
+    background: Option<f32>,
+    /// How much dark letters fade into the background (0 = all opaque)
+    #[arg(long, value_parser = parse_fraction)]
+    fade: Option<f32>,
+    /// Use bold letters for cells at least this bright (0-1)
+    #[arg(long, value_parser = parse_fraction)]
+    bold_above: Option<f32>,
+    /// Never use bold letters
+    #[arg(long, conflicts_with = "bold_above")]
+    no_bold: bool,
+    /// Effect: cells flicker at random (0-1)
+    #[arg(long, value_parser = parse_fraction)]
+    flicker: Option<f32>,
+    /// Effect: waves ripple out from the center (0-1)
+    #[arg(long, value_parser = parse_fraction)]
+    ripple: Option<f32>,
+    /// Effect: rows glitch sideways now and then (0-1)
+    #[arg(long, value_parser = parse_fraction)]
+    glitch: Option<f32>,
+    /// Effect: type the picture in over this many seconds at start (0 = off)
+    #[arg(long, value_parser = parse_seconds)]
+    reveal: Option<f32>,
+    /// Effect: glow around the mouse, radius in cells (0 = off)
+    #[arg(long, value_parser = parse_radius)]
+    mouse: Option<f32>,
+    /// Turn every effect off
+    #[arg(long, conflicts_with_all = ["flicker", "ripple", "glitch", "reveal", "mouse"])]
+    no_effects: bool,
+    /// The original look: black background, regular letters, no effects
+    #[arg(long, conflicts_with_all = ["background", "fade", "bold_above", "no_bold", "flicker", "ripple", "glitch", "reveal", "mouse", "no_effects"])]
+    plain: bool,
+}
+
+impl StyleArgs {
+    fn apply(&self, c: StyleConfig) -> StyleConfig {
+        if self.plain {
+            return StyleConfig::from_style(Style::PLAIN);
+        }
+        let off = |v: Option<f32>| if self.no_effects { Some(0.0) } else { v };
+        let pick = |new: Option<f32>, old: Option<f32>| new.or(old);
+        StyleConfig {
+            background: pick(self.background, c.background),
+            fade: pick(self.fade, c.fade),
+            bold_above: if self.no_bold {
+                Some(Style::PLAIN.bold_above)
+            } else {
+                pick(self.bold_above, c.bold_above)
+            },
+            flicker: off(pick(self.flicker, c.flicker)),
+            ripple: off(pick(self.ripple, c.ripple)),
+            glitch: off(pick(self.glitch, c.glitch)),
+            reveal: off(pick(self.reveal, c.reveal)),
+            mouse: off(pick(self.mouse, c.mouse)),
+        }
+    }
+
+    /// The configured style with these overrides on top.
+    fn resolve(&self) -> Result<Style> {
+        Ok(self.apply(Config::load()?.style).resolve())
+    }
+}
+
+fn parse_point(s: &str) -> Result<(f32, f32), String> {
+    let (x, y) = s.split_once(',').ok_or("expected X,Y")?;
+    let x: f32 = x.trim().parse().map_err(|_| "bad X")?;
+    let y: f32 = y.trim().parse().map_err(|_| "bad Y")?;
+    Ok((x, y))
+}
+
+fn parse_seconds(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|_| "expected a number of seconds")?;
+    if (0.0..=600.0).contains(&v) {
+        Ok(v)
+    } else {
+        Err("must be between 0 and 600 seconds".into())
+    }
+}
+
+fn parse_radius(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|_| "expected a radius in cells")?;
+    if (0.0..=200.0).contains(&v) {
+        Ok(v)
+    } else {
+        Err("must be between 0 and 200 cells".into())
+    }
+}
+
+fn parse_fraction(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|_| "expected a number from 0 to 1")?;
+    if (0.0..=1.0).contains(&v) {
+        Ok(v)
+    } else {
+        Err("must be between 0 and 1".into())
+    }
+}
+
+impl ConvertArgs {
+    fn options(self, cols: u16) -> Options {
+        Options {
+            cols,
+            rows: self.rows,
+            fps: self.fps,
+            max_fps: self.max_fps,
+            charset: self.charset,
+            cell_aspect: self.cell_aspect,
+            color_bits: self.color_bits,
+            invert: self.invert,
+            max_seconds: self.max_seconds,
+            level: self.level,
+        }
+    }
+}
+
+fn parse_size(s: &str) -> Result<(u32, u32), String> {
+    let (w, h) = s.split_once('x').ok_or("expected WIDTHxHEIGHT")?;
+    let w: u32 = w.parse().map_err(|_| "bad width")?;
+    let h: u32 = h.parse().map_err(|_| "bad height")?;
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return Err("size must be between 1 and 16384".into());
+    }
+    Ok((w, h))
+}
+
+fn parse_monitor(s: &str) -> Result<asciiwall_daemon::Output, String> {
+    let (index, size) = s.split_once(':').ok_or("expected INDEX:WIDTHxHEIGHT")?;
+    let (width, height) = parse_size(size)?;
+    let index = index.parse().map_err(|_| "bad monitor index")?;
+    Ok(asciiwall_daemon::Output {
+        index,
+        width,
+        height,
+    })
 }
 
 fn main() -> Result<()> {
@@ -76,50 +306,63 @@ fn main() -> Result<()> {
             input,
             output,
             cols,
-            rows,
-            fps,
-            max_fps,
-            charset,
-            invert,
-            color_bits,
-            cell_aspect,
-            max_seconds,
-            level,
+            convert,
         } => {
             let output = output.unwrap_or_else(|| {
                 PathBuf::from(input.file_name().unwrap_or_default()).with_extension("asc")
             });
-            let opts = Options {
-                cols,
-                rows,
-                fps,
-                max_fps,
-                charset,
-                cell_aspect,
-                color_bits,
-                invert,
-                max_seconds,
-                level,
+            convert_file(&input, &output, &convert.options(cols))?;
+        }
+        Command::Set {
+            input,
+            cols,
+            convert,
+        } => {
+            let file = if is_asc(&input) {
+                input
+                    .canonicalize()
+                    .with_context(|| format!("{} not found", input.display()))?
+            } else {
+                let dir = config::data_dir()?;
+                std::fs::create_dir_all(&dir)?;
+                let name = input.file_stem().context("input has no file name")?;
+                let output = dir.join(name).with_extension("asc");
+                convert_file(&input, &output, &convert.options(cols))?;
+                output
             };
-            let started = Instant::now();
-            let header = asciiwall_convert::convert(&input, &output, &opts, |n| {
-                if n % 10 == 0 {
-                    eprint!("\rconverting… {n} frames");
-                    let _ = std::io::stderr().flush();
-                }
-            })?;
-            let size = std::fs::metadata(&output)?.len();
-            eprintln!(
-                "\r{} → {}  {}x{}, {} frame(s) @ {:.2} fps, {} in {:.1}s",
-                input.display(),
-                output.display(),
-                header.cols,
-                header.rows,
-                header.frame_count,
-                header.fps(),
-                human_size(size),
-                started.elapsed().as_secs_f64(),
-            );
+            Reader::open(&file)?;
+            let mut config = Config::load()?;
+            config.wallpaper = Some(file.clone());
+            config.save()?;
+            println!("wallpaper set to {}", file.display());
+        }
+        Command::Unset => {
+            let mut config = Config::load()?;
+            config.wallpaper = None;
+            config.save()?;
+            println!("wallpaper removed");
+        }
+        Command::Style { style, reset } => {
+            let mut config = Config::load()?;
+            config.style = if reset {
+                StyleConfig::default()
+            } else {
+                style.apply(config.style)
+            };
+            config.save()?;
+            print_style(config.style.resolve());
+        }
+        Command::AutoPause { covered, battery } => {
+            let mut config = Config::load()?;
+            if covered.is_some() || battery.is_some() {
+                config.pause.covered = covered.or(config.pause.covered);
+                config.pause.battery = battery.or(config.pause.battery);
+                config.save()?;
+            }
+            let p = config.pause.resolve();
+            let on = |b: bool| if b { "on" } else { "off" };
+            println!("pause when covered: {}", on(p.covered));
+            println!("pause on battery:   {}", on(p.battery));
         }
         Command::Play { file, once, fps } => {
             let opts = asciiwall_term::PlayOptions {
@@ -128,24 +371,174 @@ fn main() -> Result<()> {
             };
             asciiwall_term::play(&file, &opts)?;
         }
-        Command::Info { file } => {
-            let reader = Reader::open(&file)?;
-            let h = reader.header();
-            let size = std::fs::metadata(&file)?.len();
-            println!("file:     {}", file.display());
-            println!("grid:     {} x {} cells", h.cols, h.rows);
-            println!("frames:   {}", h.frame_count);
-            println!("fps:      {:.3}", h.fps());
-            println!("duration: {:.2}s", h.frame_count as f64 / h.fps());
-            println!("charset:  {:?}", h.charset);
-            println!(
-                "size:     {} ({} per frame)",
-                human_size(size),
-                human_size(size / h.frame_count.max(1) as u64)
-            );
+        Command::Preview { file, fps, style } => {
+            asciiwall_daemon::run(asciiwall_daemon::Options {
+                file,
+                mode: asciiwall_daemon::Mode::Preview,
+                fps,
+                style: style.resolve()?,
+                watch: None,
+                pause: Pause::NEVER,
+            })?;
         }
+        Command::Snapshot {
+            file,
+            output,
+            size: (w, h),
+            at,
+            pointer,
+            style,
+        } => {
+            let live = asciiwall_daemon::Live {
+                time: at,
+                mouse: pointer,
+            };
+            let rgba = asciiwall_daemon::snapshot(&file, w, h, style.resolve()?, live)?;
+            write_ppm(&output, w, h, &rgba)?;
+            println!("wrote {} ({w}x{h})", output.display());
+        }
+        Command::Info { file } => print_info(&file)?,
+        Command::Daemon { monitors, file } => {
+            let standalone = monitors.is_empty();
+            let mut config = Config::load()?;
+            let file = match (file, config.wallpaper.take()) {
+                (Some(f), _) | (None, Some(f)) => f,
+                (None, None) if standalone => {
+                    // Nothing runs us again later, so wait for `asciiwall set`.
+                    eprintln!(
+                        "asciiwall: no wallpaper set yet; waiting for `asciiwall set <file>`"
+                    );
+                    config = wait_for_wallpaper()?;
+                    config.wallpaper.take().expect("waited for it")
+                }
+                (None, None) => {
+                    // Exit 0: the GNOME extension treats this as "nothing to show".
+                    eprintln!("asciiwall: no wallpaper set (use `asciiwall set <file>`)");
+                    return Ok(());
+                }
+            };
+            let style = config.style.resolve();
+            let mode = if standalone {
+                asciiwall_daemon::Mode::Layer
+            } else {
+                // GNOME: the lock screen shows the background picture, not us.
+                if let Some(size) = monitors.iter().map(|m| (m.width, m.height)).max() {
+                    let file = file.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = lockscreen::update(&file, style, size) {
+                            eprintln!("asciiwall: lock screen image not updated: {e:#}");
+                        }
+                    });
+                }
+                asciiwall_daemon::Mode::Windows(monitors)
+            };
+            asciiwall_daemon::run(asciiwall_daemon::Options {
+                file,
+                mode,
+                fps: config.fps,
+                style,
+                watch: standalone.then(config::config_path).transpose()?,
+                pause: config.pause.resolve(),
+            })?;
+        }
+        Command::Gnome {
+            action: GnomeAction::Install,
+        } => gnome::install()?,
+        Command::Gnome {
+            action: GnomeAction::Uninstall,
+        } => gnome::uninstall()?,
     }
     Ok(())
+}
+
+/// Polls the config file until it names a wallpaper.
+fn wait_for_wallpaper() -> Result<Config> {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let config = Config::load()?;
+        if config.wallpaper.is_some() {
+            return Ok(config);
+        }
+    }
+}
+
+fn is_asc(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("asc"))
+}
+
+fn convert_file(input: &Path, output: &Path, opts: &Options) -> Result<Header> {
+    let started = Instant::now();
+    let header = asciiwall_convert::convert(input, output, opts, |n| {
+        if n % 10 == 0 {
+            eprint!("\rconverting… {n} frames");
+            let _ = std::io::stderr().flush();
+        }
+    })?;
+    let size = std::fs::metadata(output)?.len();
+    eprintln!(
+        "\r{} → {}  {}x{}, {} frame(s) @ {:.2} fps, {} in {:.1}s",
+        input.display(),
+        output.display(),
+        header.cols,
+        header.rows,
+        header.frame_count,
+        header.fps(),
+        human_size(size),
+        started.elapsed().as_secs_f64(),
+    );
+    Ok(header)
+}
+
+fn print_style(s: Style) {
+    let off = |v: f32, unit: &str| {
+        if v > 0.0 {
+            format!("{v:.2}{unit}")
+        } else {
+            "off".to_string()
+        }
+    };
+    println!("background: {:.2}", s.background);
+    println!("fade:       {:.2}", s.fade);
+    if s.bold_above > 1.0 {
+        println!("bold:       never");
+    } else {
+        println!("bold above: {:.2}", s.bold_above);
+    }
+    println!("flicker:    {}", off(s.flicker, ""));
+    println!("ripple:     {}", off(s.ripple, ""));
+    println!("glitch:     {}", off(s.glitch, ""));
+    println!("reveal:     {}", off(s.reveal, " s"));
+    println!("mouse:      {}", off(s.mouse, " cells"));
+}
+
+fn print_info(file: &Path) -> Result<()> {
+    let reader = Reader::open(file)?;
+    let h = reader.header();
+    let size = std::fs::metadata(file)?.len();
+    println!("file:     {}", file.display());
+    println!("grid:     {} x {} cells", h.cols, h.rows);
+    println!("frames:   {}", h.frame_count);
+    println!("fps:      {:.3}", h.fps());
+    println!("duration: {:.2}s", h.frame_count as f64 / h.fps());
+    println!("charset:  {:?}", h.charset);
+    println!(
+        "size:     {} ({} per frame)",
+        human_size(size),
+        human_size(size / h.frame_count.max(1) as u64)
+    );
+    Ok(())
+}
+
+fn write_ppm(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+    let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+    out.extend(
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b, _]| [r, g, b]),
+    );
+    std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))
 }
 
 fn human_size(bytes: u64) -> String {
@@ -160,5 +553,18 @@ fn human_size(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{v:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_monitors() {
+        let m = parse_monitor("1:2560x1440").unwrap();
+        assert_eq!((m.index, m.width, m.height), (1, 2560, 1440));
+        assert!(parse_monitor("1x2").is_err());
+        assert!(parse_size("0x10").is_err());
     }
 }

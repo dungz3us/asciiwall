@@ -1,0 +1,7 @@
+{
+  "uuid": "asciiwall@dungz3us.github.io",
+  "name": "asciiwall",
+  "description": "Animated ASCII wallpapers. Runs the asciiwall daemon and turns its windows into the desktop background. Needs the asciiwall program: https://github.com/dungz3us/asciiwall",
+  "shell-version": ["47", "48", "49", "50"],
+  "url": "https://github.com/dungz3us/asciiwall"
+}
