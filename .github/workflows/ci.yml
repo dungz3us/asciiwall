@@ -1,0 +1,55 @@
+# Checks every push and pull request inside the same Docker image as `./dev`,
+# so CI sees exactly the local toolchain. Pushes to `beta` and `stable` run
+# these checks through release.yml instead.
+name: CI
+
+on:
+  push:
+    branches-ignore: [beta, stable]
+  pull_request:
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the dev image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          tags: asciiwall-dev
+          load: true
+          cache-from: type=gha,scope=dev-image
+          cache-to: type=gha,scope=dev-image,mode=max
+
+      # ./dev rebuilds the image when docker/Dockerfile is newer than this.
+      - run: touch .dev-stamp
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .cargo-home/registry
+            .cargo-home/git
+            target
+          key: cargo-${{ hashFiles('Cargo.lock', 'docker/Dockerfile') }}
+          restore-keys: cargo-
+
+      - name: Format
+        run: ./dev cargo fmt --all --check
+
+      - name: Clippy
+        run: ./dev cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: ./dev cargo test --workspace --locked

@@ -22,6 +22,8 @@ Everything runs inside a Docker dev container via `./dev` (Rust is not installed
 
 Manual checks without a display: `target/release/asciiwall snapshot file.asc -o out.ppm` renders off-screen through the real GPU pipeline; `--at SECONDS` and `--pointer X,Y` freeze the effects clock and fake the mouse, and the style flags (`--ripple 1`, ...) override the config. The dev machine runs GNOME, which has no layer-shell: test the layer backend in a throwaway container running headless Sway (`apt-get install sway grim mesa-vulkan-drivers`; `WLR_BACKENDS=headless WLR_RENDERER=pixman sway`, then `asciiwall daemon` and `grim`). Docker Desktop only mounts paths under `$HOME`, so put test output under `target/`, not `/tmp`. `convert` needs `ffmpeg`/`ffprobe` (present in the container). Sample inputs live in `samples/` (gitignored).
 
+CI (`.github/workflows/ci.yml`) runs `fmt --check`, `clippy -- -D warnings` and the tests through `./dev`, so keep clippy warning-free. `release.yml` builds on pushes to `beta` (rolling `beta` pre-release) and `stable` (release `v<workspace version>`, refuses an existing version) inside `ubuntu:22.04` for glibc compatibility — keep build dependencies in sync with `docker/Dockerfile`.
+
 ## Architecture
 
 Cargo workspace (edition 2024, resolver 3); shared dependency versions go in the root `[workspace.dependencies]`.

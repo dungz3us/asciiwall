@@ -160,6 +160,23 @@ Everything builds inside Docker; you do not need Rust installed.
 The image uses the same Ubuntu release as the main dev machine, so
 `target/release/asciiwall` runs directly on the host.
 
+### CI and releases
+
+GitHub Actions run `cargo fmt --check`, clippy (warnings are errors) and the
+tests on every push and pull request, in the same Docker image as `./dev`.
+Builds come from two branches:
+
+| Branch   | On push                                                                 |
+|----------|-------------------------------------------------------------------------|
+| `master` | checks only                                                             |
+| `beta`   | checks, then replaces the `beta` pre-release with a fresh build         |
+| `stable` | checks, then publishes release `v<version>` from `Cargo.toml`; fails if that version exists |
+
+Typical flow: merge `master` into `beta` to try a build, then `beta` into
+`stable` after bumping `[workspace.package] version`. Release binaries
+(`asciiwall`, `asciiwall-tui`, x86_64 Linux) are built in Ubuntu 22.04 and
+run on any distro with glibc 2.34 or newer.
+
 ## License
 
 The bundled DejaVu Sans Mono fonts (regular and bold) have their own

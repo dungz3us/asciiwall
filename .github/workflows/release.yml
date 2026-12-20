@@ -1,0 +1,115 @@
+# Release channels:
+#   beta   -> rolling pre-release "beta", replaced on every push
+#   stable -> release v<version from Cargo.toml>; fails if that version
+#             was already released (bump [workspace.package] version first)
+#
+# Binaries are built in Ubuntu 22.04 so they run on any distro with
+# glibc 2.34 or newer (what the build links against today).
+name: Release
+
+on:
+  push:
+    branches: [beta, stable]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: ci
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl pkg-config git \
+            libwayland-dev libxkbcommon-dev libvulkan-dev
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@v4
+
+      - id: version
+        name: Read the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-cargo-
+
+      - name: Build
+        run: cargo build --release --locked --bin asciiwall --bin asciiwall-tui
+
+      - name: Package
+        run: |
+          name=asciiwall-${{ steps.version.outputs.version }}-x86_64-linux
+          mkdir -p "dist/$name"
+          cp target/release/asciiwall target/release/asciiwall-tui \
+             README.md LICENSE-APACHE LICENSE-MIT "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Publish beta
+        if: github.ref_name == 'beta'
+        run: |
+          short=${GITHUB_SHA::7}
+          gh release delete beta --yes --cleanup-tag || true
+          gh release create beta dist/* \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "Beta: v$VERSION ($short)" \
+            --notes "Latest build of the \`beta\` branch, commit $GITHUB_SHA. Replaced on every push."
+
+      - name: Publish stable
+        if: github.ref_name == 'stable'
+        run: |
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "::error::v$VERSION is already released. Bump [workspace.package] version in Cargo.toml."
+            exit 1
+          fi
+          gh release create "v$VERSION" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "v$VERSION" \
+            --generate-notes
