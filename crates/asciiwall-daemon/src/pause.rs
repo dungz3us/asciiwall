@@ -3,7 +3,8 @@
 //! - **Covered**: whoever runs the daemon sends `SIGUSR1` when windows cover
 //!   every monitor and `SIGUSR2` when the wallpaper shows again (the GNOME
 //!   extension does). The handlers are installed in every daemon mode, so
-//!   these signals never kill it, even with the policy turned off.
+//!   these signals never kill it, even with the policy turned off. The layer
+//!   backend also reports it itself, through [`Handle::set_covered`].
 //! - **Battery** (Linux): the power supplies in sysfs are read every few
 //!   seconds; "on battery" means there is a mains adapter and it is offline.
 
@@ -53,10 +54,22 @@ impl Inner {
     }
 }
 
-/// Starts watching; `notify(paused)` is called from a background thread
-/// whenever the decision changes. Call it before opening any window, so the
-/// signal handlers are in place before anyone can send a signal.
-pub fn watch(policy: Pause, notify: impl Fn(bool) + Send + Sync + 'static) -> Result<()> {
+/// Lets a backend report "covered" itself.
+#[derive(Clone)]
+pub struct Handle(Arc<Inner>);
+
+impl Handle {
+    /// May call the `notify` callback given to [`watch`] right away.
+    pub fn set_covered(&self, value: bool) {
+        self.0.update(|covered, _| *covered = value);
+    }
+}
+
+/// Starts watching; `notify(paused)` is called (from a background thread,
+/// or from [`Handle::set_covered`]) whenever the decision changes. Call it
+/// before opening any window, so the signal handlers are in place before
+/// anyone can send a signal.
+pub fn watch(policy: Pause, notify: impl Fn(bool) + Send + Sync + 'static) -> Result<Handle> {
     let inner = Arc::new(Inner {
         policy,
         state: Mutex::new((false, false, false)),
@@ -79,6 +92,7 @@ pub fn watch(policy: Pause, notify: impl Fn(bool) + Send + Sync + 'static) -> Re
 
     #[cfg(target_os = "linux")]
     if policy.battery && on_battery().is_some() {
+        let inner = inner.clone();
         std::thread::Builder::new()
             .name("asciiwall-battery".into())
             .spawn(move || {
@@ -89,7 +103,7 @@ pub fn watch(policy: Pause, notify: impl Fn(bool) + Send + Sync + 'static) -> Re
                 }
             })?;
     }
-    Ok(())
+    Ok(Handle(inner))
 }
 
 /// `Some(true)` when every mains adapter is offline, `None` when there is

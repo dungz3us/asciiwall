@@ -3,6 +3,12 @@
 //! created and sized by the daemon itself. Outputs that come and go are
 //! followed. When the watched config file changes, the process re-executes
 //! itself so the new settings take effect.
+//!
+//! Every present asks for a frame callback, and a surface is not drawn again
+//! until it arrives. Compositors that skip hidden surfaces (Sway and other
+//! wlroots scene-graph compositors, KWin) then stop calling back while a
+//! window covers the wallpaper or the screen is off; when every surface has
+//! waited [`COVERED_AFTER`], the wallpaper counts as covered (auto-pause).
 
 use std::ffi::c_void;
 use std::os::unix::process::CommandExt as _;
@@ -20,6 +26,13 @@ use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::EventLoop;
 use smithay_client_toolkit::reexports::calloop::channel::{self, Event as ChannelEvent};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
+use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::{
+    wp_viewport::WpViewport, wp_viewporter::WpViewporter,
+};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
@@ -34,7 +47,7 @@ use smithay_client_toolkit::{
 };
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface};
-use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 
 use crate::player::Player;
 use crate::{Gpu, Live, Options, View};
@@ -44,6 +57,8 @@ const LAYER_SHELL: &str = "zwlr_layer_shell_v1";
 const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 /// Retry delay for a surface that could not be drawn.
 const RETRY: Duration = Duration::from_millis(16);
+/// A surface whose frame callback is this late is taken as hidden.
+const COVERED_AFTER: Duration = Duration::from_secs(1);
 
 /// Whether a Wayland session with layer-shell is reachable.
 pub fn available() -> bool {
@@ -93,7 +108,7 @@ pub fn run(opts: Options) -> Result<()> {
         .map_err(|e| anyhow!("watching the Wayland connection: {e}"))?;
 
     let (pause_tx, pause_rx) = channel::channel::<bool>();
-    crate::pause::watch(opts.pause, move |paused| {
+    let pause = crate::pause::watch(opts.pause, move |paused| {
         let _ = pause_tx.send(paused);
     })?;
     event_loop
@@ -118,7 +133,11 @@ pub fn run(opts: Options) -> Result<()> {
         seats: SeatState::new(&globals, &qh),
         compositor,
         layer_shell,
+        fractional: bind_fractional(&globals, &qh),
         pointer: None,
+        qh: qh.clone(),
+        pause,
+        covered: false,
         conn,
         error: None,
     };
@@ -133,8 +152,12 @@ pub fn run(opts: Options) -> Result<()> {
         if watch.is_some() {
             timeout = Some(timeout.map_or(WATCH_INTERVAL, |t| t.min(WATCH_INTERVAL)));
         }
-        if state.surfs.iter().any(|s| s.dirty) {
+        if state.surfs.iter().any(|s| s.dirty && s.waiting.is_none()) {
             timeout = Some(timeout.map_or(RETRY, |t| t.min(RETRY)));
+        }
+        if let Some(at) = state.covered_at() {
+            let t = at.saturating_duration_since(now);
+            timeout = Some(timeout.map_or(t, |old| old.min(t)));
         }
         event_loop
             .dispatch(timeout, &mut state)
@@ -153,6 +176,10 @@ pub fn run(opts: Options) -> Result<()> {
             state.surfs.iter_mut().for_each(|s| s.dirty = true);
         }
         state.draw_dirty();
+        if state.covered_at().is_some_and(|at| Instant::now() >= at) {
+            state.covered = true;
+            state.pause.set_covered(true);
+        }
 
         if let Some((path, stamp)) = &watch
             && modified(path) != *stamp
@@ -201,9 +228,16 @@ struct Surf {
     output: wl_output::WlOutput,
     /// Logical size from the last configure.
     size: (u32, u32),
-    scale: i32,
+    /// Scale in 120ths (the fractional-scale protocol's unit): 150 = 1.25.
+    scale120: u32,
+    /// With fractional scaling: the buffer is drawn at the physical size and
+    /// the viewport maps it onto the logical size.
+    viewport: Option<WpViewport>,
+    fractional: Option<WpFractionalScaleV1>,
     mouse: Option<(f32, f32)>,
     dirty: bool,
+    /// When the last present was made, while its frame callback is pending.
+    waiting: Option<Instant>,
 }
 
 struct Target {
@@ -214,9 +248,34 @@ struct Target {
 
 impl Surf {
     fn physical(&self) -> (u32, u32) {
-        let s = self.scale.max(1) as u32;
-        (self.size.0 * s, self.size.1 * s)
+        let s = self.scale120.max(120);
+        let px = |v: u32| (v * s).div_ceil(120).max(1);
+        (px(self.size.0), px(self.size.1))
     }
+
+    fn scale(&self) -> f64 {
+        self.scale120.max(120) as f64 / 120.0
+    }
+}
+
+impl Drop for Surf {
+    fn drop(&mut self) {
+        if let Some(v) = self.viewport.take() {
+            v.destroy();
+        }
+        if let Some(f) = self.fractional.take() {
+            f.destroy();
+        }
+    }
+}
+
+fn bind_fractional(
+    globals: &wayland_client::globals::GlobalList,
+    qh: &QueueHandle<State>,
+) -> Option<(WpFractionalScaleManagerV1, WpViewporter)> {
+    let manager = globals.bind(qh, 1..=1, ()).ok()?;
+    let viewporter = globals.bind(qh, 1..=1, ()).ok()?;
+    Some((manager, viewporter))
 }
 
 /// Field order matters here too: surfaces, then the GPU, then the instance,
@@ -231,7 +290,13 @@ struct State {
     seats: SeatState,
     compositor: CompositorState,
     layer_shell: LayerShell,
+    /// Both present: render at fractional scales (e.g. 1.25) exactly.
+    fractional: Option<(WpFractionalScaleManagerV1, WpViewporter)>,
     pointer: Option<wl_pointer::WlPointer>,
+    qh: QueueHandle<State>,
+    pause: crate::pause::Handle,
+    /// Reported to `pause` as covered (no frame callbacks for a while).
+    covered: bool,
     conn: Connection,
     error: Option<anyhow::Error>,
 }
@@ -264,7 +329,13 @@ impl State {
     fn setup_target(&mut self, i: usize) -> Result<()> {
         let (width, height) = self.surfs[i].physical();
         let wl = self.surfs[i].layer.wl_surface().clone();
-        wl.set_buffer_scale(self.surfs[i].scale.max(1));
+        match &self.surfs[i].viewport {
+            Some(viewport) => {
+                let (lw, lh) = self.surfs[i].size;
+                viewport.set_destination(lw as i32, lh as i32);
+            }
+            None => wl.set_buffer_scale((self.surfs[i].scale120 / 120).max(1) as i32),
+        }
 
         if self.gpu.is_none() {
             let display = self.display()?;
@@ -295,6 +366,18 @@ impl State {
             self.surfs[i].target = Some(self.target(surface, width, height)?);
         }
         self.surfs[i].dirty = true;
+        let s = &self.surfs[i];
+        eprintln!(
+            "asciiwall: output {}x{} at scale {} -> {width}x{height} pixels{}",
+            s.size.0,
+            s.size.1,
+            s.scale(),
+            if s.viewport.is_some() {
+                " (fractional)"
+            } else {
+                ""
+            }
+        );
         Ok(())
     }
 
@@ -311,15 +394,41 @@ impl State {
 
     fn draw_dirty(&mut self) {
         let Some(gpu) = self.gpu.as_mut() else { return };
-        let time = self.player.time(Instant::now());
-        for s in self.surfs.iter_mut().filter(|s| s.dirty) {
+        let now = Instant::now();
+        let time = self.player.time(now);
+        for s in self
+            .surfs
+            .iter_mut()
+            .filter(|s| s.dirty && s.waiting.is_none())
+        {
             let Some(t) = &s.target else { continue };
             let live = Live {
                 time,
                 mouse: s.mouse,
             };
-            s.dirty = !crate::present(gpu, &t.surface, &t.config, &t.view, live, || {});
+            let wl = s.layer.wl_surface();
+            // Rides on the commit that presenting makes.
+            wl.frame(&self.qh, wl.clone());
+            let drawn = crate::present(gpu, &t.surface, &t.config, &t.view, live, || {});
+            s.dirty = !drawn;
+            if drawn {
+                s.waiting = Some(now);
+            }
         }
+    }
+
+    /// When every drawn surface will have waited too long for its frame
+    /// callback; `None` if one is not waiting or it already counts.
+    fn covered_at(&self) -> Option<Instant> {
+        if self.covered {
+            return None;
+        }
+        let mut latest = None;
+        for s in self.surfs.iter().filter(|s| s.target.is_some()) {
+            let since = s.waiting?;
+            latest = latest.max(Some(since));
+        }
+        latest.map(|t| t + COVERED_AFTER)
     }
 
     fn index_of(&self, wl: &wl_surface::WlSurface) -> Option<usize> {
@@ -340,7 +449,10 @@ impl CompositorHandler for State {
         new_factor: i32,
     ) {
         if let Some(i) = self.index_of(surface) {
-            self.surfs[i].scale = new_factor;
+            if self.surfs[i].viewport.is_some() {
+                return; // the fractional scale event covers it
+            }
+            self.surfs[i].scale120 = new_factor.max(1) as u32 * 120;
             if self.surfs[i].size.0 > 0
                 && let Err(e) = self.setup_target(i)
             {
@@ -358,7 +470,22 @@ impl CompositorHandler for State {
     ) {
     }
 
-    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        let Some(i) = self.index_of(surface) else {
+            return;
+        };
+        self.surfs[i].waiting = None;
+        if self.covered {
+            self.covered = false;
+            self.pause.set_covered(false);
+        }
+    }
 
     fn surface_enter(
         &mut self,
@@ -390,6 +517,13 @@ impl OutputHandler for State {
             .info(&output)
             .map_or(1, |info| info.scale_factor);
         let surface = self.compositor.create_surface(qh);
+        let (viewport, fractional) = match &self.fractional {
+            Some((manager, viewporter)) => (
+                Some(viewporter.get_viewport(&surface, qh, ())),
+                Some(manager.get_fractional_scale(&surface, qh, surface.clone())),
+            ),
+            None => (None, None),
+        };
         let layer = self.layer_shell.create_layer_surface(
             qh,
             surface,
@@ -408,9 +542,12 @@ impl OutputHandler for State {
             layer,
             output,
             size: (0, 0),
-            scale,
+            scale120: scale.max(1) as u32 * 120,
+            viewport,
+            fractional,
             mouse: None,
             dirty: false,
+            waiting: None,
         });
     }
 
@@ -518,7 +655,7 @@ impl PointerHandler for State {
                 continue;
             };
             let s = &mut self.surfs[i];
-            let scale = s.scale.max(1) as f64;
+            let scale = s.scale();
             s.mouse = match event.kind {
                 PointerEventKind::Leave { .. } => None,
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => Some((
@@ -532,6 +669,51 @@ impl PointerHandler for State {
         }
     }
 }
+
+impl Dispatch<WpFractionalScaleV1, wl_surface::WlSurface> for State {
+    fn event(
+        state: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        surface: &wl_surface::WlSurface,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let wp_fractional_scale_v1::Event::PreferredScale { scale } = event else {
+            return;
+        };
+        let Some(i) = state.index_of(surface) else {
+            return;
+        };
+        if state.surfs[i].scale120 == scale {
+            return;
+        }
+        state.surfs[i].scale120 = scale;
+        if state.surfs[i].size.0 > 0
+            && let Err(e) = state.setup_target(i)
+        {
+            state.fail(e);
+        }
+    }
+}
+
+/// Requests only, no events.
+macro_rules! no_events {
+    ($($t:ty),*) => {$(
+        impl Dispatch<$t, ()> for State {
+            fn event(
+                _: &mut Self,
+                _: &$t,
+                _: <$t as Proxy>::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+    )*};
+}
+no_events!(WpFractionalScaleManagerV1, WpViewporter, WpViewport);
 
 impl ProvidesRegistryState for State {
     fn registry(&mut self) -> &mut RegistryState {

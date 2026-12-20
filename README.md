@@ -91,11 +91,15 @@ asciiwall auto-pause --battery off       # keep playing on battery
 asciiwall auto-pause --covered off       # keep playing behind windows
 ```
 
-A monitor counts as covered when one window fills its whole work area
-(maximized, fullscreen, or just that big). Detecting this needs the GNOME
-extension, so on other desktops only the battery rule applies for now;
-there, anything can pause the daemon by sending it `SIGUSR1` and resume it
-with `SIGUSR2`.
+On GNOME, the extension counts a monitor as covered when one window fills
+its whole work area (maximized, fullscreen, or just that big). On Sway and
+other layer-shell compositors the daemon notices by itself: the compositor
+stops asking a hidden wallpaper for frames (behind opaque windows, or with
+the screen off), and after a second without any, it pauses. Anything else
+can pause the daemon by sending it `SIGUSR1` and resume it with `SIGUSR2`.
+
+Fractional display scales (125%, 150%, ...) are drawn at the exact pixel
+size on compositors with `wp_fractional_scale_v1` (Sway, Hyprland, KDE).
 
 ### Converting and previewing
 
@@ -143,7 +147,7 @@ asciiwall info clip.asc
 1. ~~Converter + terminal player~~
 2. ~~Wallpaper on Linux: GNOME (via a small Shell extension), wlroots/KDE (layer-shell)~~
 3. ~~GPU renderer + effects (flicker, ripple, typing reveal, glitch, mouse interaction)~~
-4. ~~Auto-pause (covered by windows, battery)~~; covered detection outside GNOME; audio
+4. ~~Auto-pause (covered by windows, battery)~~, audio
 5. Windows, then macOS
 6. Optional front-ends, shipped as separate builds: ~~TUI~~, GUI
 
