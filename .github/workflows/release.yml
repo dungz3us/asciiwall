@@ -1,5 +1,6 @@
 # Release channels:
-#   beta   -> rolling pre-release "beta", replaced on every push
+#   beta   -> rolling pre-release tagged "latest-beta", replaced on every push
+#             (not "beta": a tag named like the branch makes `git push origin x:beta` ambiguous)
 #   stable -> release v<version from Cargo.toml>; fails if that version
 #             was already released (bump [workspace.package] version first)
 #
@@ -95,8 +96,8 @@ jobs:
         if: github.ref_name == 'beta'
         run: |
           short=${GITHUB_SHA::7}
-          gh release delete beta --yes --cleanup-tag || true
-          gh release create beta dist/* \
+          gh release delete latest-beta --yes --cleanup-tag || true
+          gh release create latest-beta dist/* \
             --prerelease \
             --target "$GITHUB_SHA" \
             --title "Beta: v$VERSION ($short)" \

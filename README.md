@@ -173,7 +173,7 @@ Builds come from two branches:
 | Branch   | On push                                                                 |
 |----------|-------------------------------------------------------------------------|
 | `master` | checks only                                                             |
-| `beta`   | checks, then replaces the `beta` pre-release with a fresh build         |
+| `beta`   | checks, then replaces the `latest-beta` pre-release with a fresh build  |
 | `stable` | checks, then publishes release `v<version>` from `Cargo.toml`; fails if that version exists |
 
 Typical flow: merge `master` into `beta` to try a build, then `beta` into
