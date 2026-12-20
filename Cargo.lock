@@ -165,7 +165,7 @@ checksum = "175571dd1d178ced59193a6fc02dde1b972eb0bc56c892cde9beeceac5bf0f6b"
 
 [[package]]
 name = "asciiwall"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "asciiwall-config",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "asciiwall-config"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "asciiwall-convert"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "asciiwall-core",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "asciiwall-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "zstd",
@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "asciiwall-daemon"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "asciiwall-config",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "asciiwall-gui"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "asciiwall-config",
@@ -235,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "asciiwall-term"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "asciiwall-core",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "asciiwall-tui"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "asciiwall-config",
