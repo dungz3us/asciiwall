@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use asciiwall_config::{self as config, Config, Style as WallStyle, StyleConfig};
+use asciiwall_config::{self as config, Config, PauseConfig, Style as WallStyle, StyleConfig};
 use asciiwall_core::{CELL_BYTES, Header, Reader};
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -106,6 +106,18 @@ const FIELDS: [Field; 8] = [
 ];
 const BOLD_FIELD: usize = 2;
 
+/// On/off rows under the style fields: the `[pause]` table.
+const TOGGLES: [&str; 2] = ["pause: covered", "pause: battery"];
+/// Rows in the Style panel.
+const ROWS: usize = FIELDS.len() + TOGGLES.len();
+
+fn toggle(c: &mut PauseConfig, i: usize) -> &mut Option<bool> {
+    match i {
+        0 => &mut c.covered,
+        _ => &mut c.battery,
+    }
+}
+
 fn slot(c: &mut StyleConfig, i: usize) -> &mut Option<f32> {
     match i {
         0 => &mut c.background,
@@ -130,6 +142,11 @@ fn value(s: &WallStyle, i: usize) -> f32 {
         s.reveal,
         s.mouse,
     ][i]
+}
+
+fn toggle_value(c: &PauseConfig, i: usize) -> bool {
+    let p = c.resolve();
+    [p.covered, p.battery][i]
 }
 
 /// A wallpaper file on disk.
@@ -266,6 +283,8 @@ struct App {
     preview: Option<Preview>,
     /// The `[style]` table as saved, with the user's edits.
     style: StyleConfig,
+    /// The `[pause]` table, likewise.
+    pause: PauseConfig,
     field: usize,
     focus: Focus,
     /// The configured wallpaper, to mark it in the list.
@@ -285,6 +304,7 @@ impl App {
             list: ListState::default(),
             preview: None,
             style: config.style,
+            pause: config.pause,
             field: 0,
             focus: Focus::Files,
             current: config.wallpaper,
@@ -474,14 +494,30 @@ impl App {
     }
 
     fn style_key(&mut self, code: KeyCode) {
-        let n = FIELDS.len();
+        let n = ROWS;
+        let toggle_row = self.field.checked_sub(FIELDS.len());
         match code {
             KeyCode::Up | KeyCode::Char('k') => self.field = (self.field + n - 1) % n,
             KeyCode::Down | KeyCode::Char('j') => self.field = (self.field + 1) % n,
+            KeyCode::Left
+            | KeyCode::Char('h')
+            | KeyCode::Right
+            | KeyCode::Char('l')
+            | KeyCode::Enter
+            | KeyCode::Char(' ')
+                if let Some(t) = toggle_row =>
+            {
+                let on = toggle_value(&self.pause, t);
+                *toggle(&mut self.pause, t) = Some(!on);
+                self.save_at = Some(Instant::now() + SAVE_DELAY);
+            }
             KeyCode::Left | KeyCode::Char('h') => self.nudge(-1.0),
             KeyCode::Right | KeyCode::Char('l') => self.nudge(1.0),
             KeyCode::Char('d') => {
-                *slot(&mut self.style, self.field) = None;
+                match toggle_row {
+                    Some(t) => *toggle(&mut self.pause, t) = None,
+                    None => *slot(&mut self.style, self.field) = None,
+                }
                 self.save_at = Some(Instant::now() + SAVE_DELAY);
             }
             _ => {}
@@ -506,6 +542,7 @@ impl App {
         }
         let mut config = Config::load()?;
         config.style = self.style;
+        config.pause = self.pause;
         config.save()
     }
 
@@ -578,11 +615,8 @@ impl App {
             Layout::vertical([Constraint::Min(5), Constraint::Length(1)]).areas(f.area());
         let [left, right] =
             Layout::horizontal([Constraint::Length(38), Constraint::Min(20)]).areas(main);
-        let [files, style] = Layout::vertical([
-            Constraint::Min(4),
-            Constraint::Length(FIELDS.len() as u16 + 2),
-        ])
-        .areas(left);
+        let [files, style] =
+            Layout::vertical([Constraint::Min(4), Constraint::Length(ROWS as u16 + 2)]).areas(left);
 
         self.draw_files(f, files);
         self.draw_style(f, style);
@@ -639,7 +673,7 @@ impl App {
     fn draw_style(&self, f: &mut Frame, area: Rect) {
         let focused = self.focus == Focus::Style;
         let resolved = self.style.resolve();
-        let lines: Vec<Line> = FIELDS
+        let mut lines: Vec<Line> = FIELDS
             .iter()
             .enumerate()
             .map(|(i, field)| {
@@ -682,6 +716,31 @@ impl App {
                 ])
             })
             .collect();
+        for (t, name) in TOGGLES.iter().enumerate() {
+            let on = toggle_value(&self.pause, t);
+            let mut copy = self.pause;
+            let custom = toggle(&mut copy, t).is_some();
+            let name_style = if focused && self.field == FIELDS.len() + t {
+                Style::new().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::new()
+            };
+            let (text, color) = if on {
+                ("on", Color::Green)
+            } else {
+                ("off", Color::DarkGray)
+            };
+            let value_style = if custom {
+                Style::new().fg(color)
+            } else {
+                Style::new().fg(color).add_modifier(Modifier::DIM)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("{name:<15}"), name_style),
+                Span::raw("      "),
+                Span::styled(text, value_style),
+            ]));
+        }
         f.render_widget(
             Paragraph::new(lines).block(self.block("Style", focused)),
             area,
@@ -742,6 +801,9 @@ impl App {
                 Focus::Files => {
                     " ↑↓ choose · Enter set wallpaper · u unset · c convert · r refresh · Tab style · q quit"
                 }
+                Focus::Style if self.field >= FIELDS.len() => {
+                    " ↑↓ setting · ←→/Space toggle · d default · Tab files · q quit"
+                }
                 Focus::Style => {
                     " ↑↓ setting · ←→ adjust · d default · Tab files · c convert · q quit"
                 }
@@ -784,6 +846,17 @@ mod tests {
                 "field {i}"
             );
         }
+    }
+
+    #[test]
+    fn toggles_flip_pause_settings() {
+        let mut c = PauseConfig::default();
+        for t in 0..TOGGLES.len() {
+            assert!(toggle_value(&c, t), "on by default");
+            *toggle(&mut c, t) = Some(false);
+            assert!(!toggle_value(&c, t));
+        }
+        assert_eq!(c.resolve(), asciiwall_config::Pause::NEVER);
     }
 
     #[test]
