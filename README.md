@@ -7,12 +7,36 @@ CPU.
 > Status: early. Works as a wallpaper on GNOME (Wayland) and on compositors
 > with wlr layer-shell (Sway, Hyprland, KDE Plasma, river, labwc, ...).
 
+## Install
+
+On x86_64 Linux (any distro with glibc 2.35 or newer), no root needed:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/dungz3us/asciiwall/stable/install.sh | sh
+```
+
+This downloads the latest release, checks its SHA-256 and runs
+`asciiwall install`, which copies `asciiwall`, `asciiwall-tui` and
+`asciiwall-gui` to `~/.local/bin`, adds the app to the menu, and sets the
+wallpaper up for your desktop: the GNOME extension on GNOME (log out and in
+once after the first install), a login entry on KDE Plasma, and the line to
+add to your config on Sway, Hyprland and other layer-shell compositors.
+Converting videos needs `ffmpeg` (`sudo apt install ffmpeg`).
+
+```sh
+asciiwall update            # install a newer release (--check only looks, --beta for beta builds)
+asciiwall uninstall         # remove it again (--purge also deletes settings and wallpapers)
+```
+
+From a downloaded tarball, run `./asciiwall install` inside it; from a
+build, `target/release/asciiwall install`.
+
 ## Usage
 
 ### As a wallpaper (GNOME)
 
 ```sh
-asciiwall gnome install        # once; then log out and back in
+asciiwall gnome install        # done by `asciiwall install`; then log out and back in
 asciiwall set clip.mp4         # converts and shows it (images and .asc files work too)
 asciiwall unset
 ```

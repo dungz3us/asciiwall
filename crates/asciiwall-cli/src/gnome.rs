@@ -28,12 +28,12 @@ fn metadata(binary: &Path) -> String {
     )
 }
 
-pub fn install() -> Result<()> {
-    let binary = std::env::current_exe()?.canonicalize()?;
+/// Installs the extension so that it runs `binary`.
+pub fn install(binary: &Path) -> Result<()> {
     let dir = config::gnome_extensions_dir()?.join(UUID);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     std::fs::write(dir.join("extension.js"), EXTENSION_JS)?;
-    std::fs::write(dir.join("metadata.json"), metadata(&binary))?;
+    std::fs::write(dir.join("metadata.json"), metadata(binary))?;
     println!("installed the GNOME extension to {}", dir.display());
     println!("it will run {}", binary.display());
 
@@ -48,6 +48,10 @@ pub fn install() -> Result<()> {
         println!("\nnext: asciiwall set <image, video or .asc file>");
     }
     Ok(())
+}
+
+pub fn is_installed() -> bool {
+    config::gnome_extensions_dir().is_ok_and(|d| d.join(UUID).exists())
 }
 
 pub fn uninstall() -> Result<()> {

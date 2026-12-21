@@ -212,6 +212,22 @@ fn xdg(var: &str, fallback: &[&str]) -> Result<PathBuf> {
     }
 }
 
+/// `$XDG_DATA_HOME`, usually `~/.local/share`.
+pub fn data_home() -> Result<PathBuf> {
+    xdg("XDG_DATA_HOME", &[".local", "share"])
+}
+
+/// `$XDG_CONFIG_HOME`, usually `~/.config`.
+pub fn config_home() -> Result<PathBuf> {
+    xdg("XDG_CONFIG_HOME", &[".config"])
+}
+
+/// Where `asciiwall install` puts the programs: `$XDG_BIN_HOME`, usually
+/// `~/.local/bin`.
+pub fn bin_dir() -> Result<PathBuf> {
+    xdg("XDG_BIN_HOME", &[".local", "bin"])
+}
+
 pub fn config_path() -> Result<PathBuf> {
     Ok(xdg("XDG_CONFIG_HOME", &[".config"])?
         .join("asciiwall")

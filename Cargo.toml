@@ -21,6 +21,7 @@ zstd = "0.13"
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
 png = "0.18.1"
+serde_json = "1.0.157"
 
 [profile.release]
 lto = true

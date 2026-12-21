@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="sky" gradientUnits="userSpaceOnUse" x1="0" y1="26" x2="0" y2="108">
+      <stop offset="0" stop-color="#7fd3ff"/>
+      <stop offset="0.45" stop-color="#ffd36e"/>
+      <stop offset="0.75" stop-color="#ff7a6b"/>
+      <stop offset="1" stop-color="#c77dff"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="#14161d"/>
+  <g font-family="DejaVu Sans Mono, monospace" font-weight="bold" font-size="20"
+     fill="url(#sky)" text-anchor="middle">
+    <text x="29" y="40">.</text>
+    <text x="43" y="40">:</text>
+    <text x="57" y="40">-</text>
+    <text x="71" y="40">=</text>
+    <text x="85" y="40">+</text>
+    <text x="99" y="40">*</text>
+    <text x="29" y="61">:</text>
+    <text x="43" y="61">=</text>
+    <text x="57" y="61">+</text>
+    <text x="71" y="61">*</text>
+    <text x="85" y="61">#</text>
+    <text x="99" y="61">%</text>
+    <text x="29" y="82">+</text>
+    <text x="43" y="82">*</text>
+    <text x="57" y="82">#</text>
+    <text x="71" y="82">%</text>
+    <text x="85" y="82">@</text>
+    <text x="99" y="82">@</text>
+    <text x="29" y="103">#</text>
+    <text x="43" y="103">%</text>
+    <text x="57" y="103">@</text>
+    <text x="71" y="103">@</text>
+    <text x="85" y="103">@</text>
+    <text x="99" y="103">@</text>
+  </g>
+</svg>

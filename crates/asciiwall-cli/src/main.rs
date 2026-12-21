@@ -1,4 +1,5 @@
 mod gnome;
+mod install;
 mod lockscreen;
 
 use std::io::Write;
@@ -115,6 +116,27 @@ enum Command {
         /// Show this file instead of the configured wallpaper
         #[arg(long)]
         file: Option<PathBuf>,
+    },
+    /// Install the programs next to this one into ~/.local/bin, add the app
+    /// to the menu and set the wallpaper up for this desktop (also updates)
+    Install,
+    /// Remove what `install` added
+    Uninstall {
+        /// Also delete your settings and converted wallpapers
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Download and install the latest release from GitHub
+    Update {
+        /// Only say whether a newer version exists
+        #[arg(long)]
+        check: bool,
+        /// Use the latest beta build instead of the latest stable release
+        #[arg(long)]
+        beta: bool,
+        /// Reinstall even if the version is not newer
+        #[arg(long)]
+        force: bool,
     },
     /// Manage the GNOME Shell integration
     Gnome {
@@ -449,9 +471,12 @@ fn main() -> Result<()> {
                 pause: config.pause.resolve(),
             })?;
         }
+        Command::Install => install::install()?,
+        Command::Uninstall { purge } => install::uninstall(purge)?,
+        Command::Update { check, beta, force } => install::update(check, beta, force)?,
         Command::Gnome {
             action: GnomeAction::Install,
-        } => gnome::install()?,
+        } => gnome::install(&std::env::current_exe()?.canonicalize()?)?,
         Command::Gnome {
             action: GnomeAction::Uninstall,
         } => gnome::uninstall()?,
