@@ -26,6 +26,15 @@ const SAVE_DELAY: Duration = Duration::from_millis(400);
 const PREVIEW_ASPECT: f32 = 16.0 / 9.0;
 /// Upper bound on preview pixels, to keep the read-back cheap.
 const PREVIEW_MAX_WIDTH: f32 = 1600.0;
+/// List thumbnails, in points (16:9 like the preview).
+const THUMB: egui::Vec2 = egui::vec2(112.0, 63.0);
+/// Thumbnails show at most this many frames in: the first ones are often
+/// black, and every frame before it has to be decoded.
+const THUMB_FRAME: u32 = 90;
+/// Width of the side panels. Fixed: a resizable panel grows with anything
+/// that overflows it.
+const FILES_WIDTH: f32 = 280.0;
+const STYLE_WIDTH: f32 = 310.0;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -33,7 +42,7 @@ fn main() -> eframe::Result {
             .with_title("asciiwall")
             .with_app_id("asciiwall")
             .with_inner_size([1200.0, 720.0])
-            .with_min_inner_size([800.0, 480.0])
+            .with_min_inner_size([960.0, 560.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };
@@ -137,6 +146,9 @@ struct Entry {
     name: String,
     header: Option<Header>,
     bytes: u64,
+    /// A frame as one pixel per cell, uploaded on first use.
+    thumb: Option<egui::ColorImage>,
+    texture: Option<egui::TextureHandle>,
 }
 
 impl Entry {
@@ -147,12 +159,43 @@ impl Entry {
         );
         let header = Reader::open(&path).ok().map(|r| r.header().clone());
         let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+        let thumb = thumbnail(&path).ok();
         Entry {
             path,
             name,
             header,
             bytes,
+            thumb,
+            texture: None,
         }
+    }
+
+    fn texture(&mut self, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
+        if self.texture.is_none()
+            && let Some(image) = self.thumb.take()
+        {
+            let name = format!("thumb:{}", self.path.display());
+            self.texture = Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR));
+        }
+        self.texture.as_ref()
+    }
+
+    /// "320×90 cells · 754 frames · 30 fps · 9.3 MiB"
+    fn summary(&self) -> String {
+        let Some(h) = &self.header else {
+            return "cannot be read".into();
+        };
+        let mut parts = vec![format!("{}×{} cells", h.cols, h.rows)];
+        parts.push(if h.frame_count == 1 {
+            "still image".into()
+        } else {
+            format!("{} frames", h.frame_count)
+        });
+        if h.frame_count > 1 {
+            parts.push(format!("{:.0} fps", h.fps()));
+        }
+        parts.push(human_size(self.bytes));
+        parts.join("  ·  ")
     }
 }
 
@@ -410,11 +453,11 @@ impl eframe::App for App {
 
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::left("files")
-            .default_size(260.0)
-            .resizable(true)
+            .exact_size(FILES_WIDTH)
+            .resizable(false)
             .show(ui, |ui| self.files_panel(ui));
         egui::Panel::right("style")
-            .default_size(300.0)
+            .exact_size(STYLE_WIDTH)
             .resizable(false)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.style_panel(ui));
@@ -460,12 +503,19 @@ impl App {
                 };
                 ui.label(RichText::new(msg).color(color));
             } else {
-                ui.weak("Drop a video or image on the window to convert it.");
+                ui.weak("Double-click a wallpaper to use it. Changes apply on their own.");
             }
         });
     }
 
     fn files_panel(&mut self, ui: &mut egui::Ui) {
+        // The convert box is pinned to the bottom; the list fills the rest.
+        egui::Panel::bottom("convert")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| self.convert_box(ui));
+
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.heading("Wallpapers");
@@ -480,30 +530,19 @@ impl App {
         let mut clicked = None;
         let mut set = None;
         egui::ScrollArea::vertical()
-            .auto_shrink([false, true])
-            .max_height(ui.available_height() - 150.0)
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 if self.entries.is_empty() {
+                    ui.add_space(8.0);
                     ui.weak("No wallpapers yet. Convert a video or image below.");
                 }
-                for (i, e) in self.entries.iter().enumerate() {
-                    let active = self.current.as_ref() == Some(&e.path);
-                    // egui's bundled fonts lack most symbols: plain text only.
-                    let mut text = if active {
-                        RichText::new(format!("{}   (wallpaper)", e.name)).strong()
-                    } else {
-                        RichText::new(&e.name)
-                    };
-                    if e.header.is_none() {
-                        text = text.color(Color32::from_rgb(230, 90, 80));
-                    }
-                    let r = ui.selectable_label(self.selected == Some(i), text);
-                    let r = r.on_hover_text(e.path.display().to_string());
+                for i in 0..self.entries.len() {
+                    let r = self.card(ui, i);
                     if r.clicked() {
                         clicked = Some(i);
                     }
                     if r.double_clicked() {
-                        set = Some(e.path.clone());
+                        set = Some(self.entries[i].path.clone());
                     }
                 }
             });
@@ -513,46 +552,126 @@ impl App {
         if let Some(p) = set {
             self.set_wallpaper(Some(p));
         }
+    }
 
-        ui.separator();
-        ui.horizontal(|ui| {
-            let selected = self.selected_entry().map(|e| e.path.clone());
-            let is_current = selected.is_some() && selected == self.current;
-            if ui
-                .add_enabled(
-                    selected.is_some() && !is_current,
-                    egui::Button::new("Set as wallpaper"),
-                )
-                .clicked()
-            {
-                self.set_wallpaper(selected);
-            }
-            if ui
-                .add_enabled(self.current.is_some(), egui::Button::new("Remove"))
-                .on_hover_text("Stop showing a wallpaper")
-                .clicked()
-            {
-                self.set_wallpaper(None);
-            }
-        });
+    /// One list entry: thumbnail, name, size, and a mark on the wallpaper.
+    fn card(&mut self, ui: &mut egui::Ui, i: usize) -> egui::Response {
+        const PAD: f32 = 6.0;
+        let selected = self.selected == Some(i);
+        let active = self.current.as_ref() == Some(&self.entries[i].path);
+        let size = egui::vec2(ui.available_width(), THUMB.y + 2.0 * PAD);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        let response = response.on_hover_text(self.entries[i].path.display().to_string());
+        let visuals = ui.visuals().clone();
+        let painter = ui.painter().with_clip_rect(rect);
 
-        ui.add_space(8.0);
-        ui.label("Convert a video or image:");
-        ui.horizontal(|ui| {
-            let edit = egui::TextEdit::singleline(&mut self.convert_path)
-                .hint_text("/path/to/clip.mp4")
-                .desired_width(ui.available_width() - 70.0);
-            let r = ui.add(edit);
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let go = ui
-                .add_enabled(self.job.is_none(), egui::Button::new("Convert"))
-                .clicked();
-            if (go || enter) && !self.convert_path.trim().is_empty() {
-                let path = expand_home(self.convert_path.trim());
-                self.start_convert(path);
-            }
-        });
-        ui.weak("…or drop a file on the window.");
+        let fill = if selected {
+            visuals.selection.bg_fill.gamma_multiply(0.45)
+        } else if response.hovered() {
+            visuals.widgets.hovered.weak_bg_fill
+        } else {
+            Color32::TRANSPARENT
+        };
+        painter.rect_filled(rect, 6.0, fill);
+
+        let thumb = egui::Rect::from_min_size(rect.min + egui::vec2(PAD, PAD), THUMB);
+        painter.rect_filled(thumb, 4.0, Color32::BLACK);
+        let entry = &mut self.entries[i];
+        if let Some(t) = entry.texture(ui.ctx()) {
+            let [w, h] = t.resolution();
+            // Cells are twice as tall as wide.
+            let uv = cover_uv(w as f32 / (2.0 * h as f32), THUMB.x / THUMB.y);
+            painter.image(t.id(), thumb, uv, Color32::WHITE);
+        }
+
+        let x = thumb.right() + 10.0;
+        let strong = visuals.strong_text_color();
+        let weak = visuals.weak_text_color();
+        let name_color = if entry.header.is_some() {
+            strong
+        } else {
+            Color32::from_rgb(230, 90, 80)
+        };
+        painter.text(
+            egui::pos2(x, thumb.top() + 2.0),
+            egui::Align2::LEFT_TOP,
+            &entry.name,
+            egui::FontId::proportional(14.5),
+            name_color,
+        );
+        // Two short lines: the side panel is narrow.
+        let lines = match &entry.header {
+            Some(h) if h.frame_count == 1 => format!(
+                "still image\n{}×{}  ·  {}",
+                h.cols,
+                h.rows,
+                human_size(entry.bytes)
+            ),
+            Some(h) => format!(
+                "{} frames  ·  {:.0} fps\n{}×{}  ·  {}",
+                h.frame_count,
+                h.fps(),
+                h.cols,
+                h.rows,
+                human_size(entry.bytes)
+            ),
+            None => "cannot be read".into(),
+        };
+        let galley = painter.layout(lines, egui::FontId::proportional(11.5), weak, f32::INFINITY);
+        painter.galley(egui::pos2(x, thumb.top() + 22.0), galley, weak);
+        if active {
+            // Over the thumbnail's corner.
+            let text = painter.layout_no_wrap(
+                "WALLPAPER".into(),
+                egui::FontId::proportional(10.0),
+                Color32::BLACK,
+            );
+            let badge = egui::Rect::from_min_size(
+                egui::pos2(thumb.left() + 4.0, thumb.bottom() - text.size().y - 8.0),
+                text.size() + egui::vec2(8.0, 4.0),
+            );
+            painter.rect_filled(badge, 3.0, Color32::from_rgb(110, 200, 120));
+            painter.galley(badge.min + egui::vec2(4.0, 2.0), text, Color32::BLACK);
+        }
+        response
+    }
+
+    fn convert_box(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        egui::Frame::group(ui.style())
+            .corner_radius(6.0)
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Add a wallpaper").strong());
+                if let Some(job) = &self.job {
+                    let n = job.frames.load(Ordering::Relaxed);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(format!("Converting {}… {n} frames", job.name));
+                    });
+                    return;
+                }
+                ui.weak("Drop a video or image on the window, or enter its path:");
+                ui.add_space(2.0);
+                // Button first (right to left), then the field takes exactly
+                // what is left.
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let go = ui.button("Convert").clicked();
+                        let edit = egui::TextEdit::singleline(&mut self.convert_path)
+                            .hint_text("~/Videos/clip.mp4");
+                        let height = ui.spacing().interact_size.y;
+                        let r = ui.add_sized([ui.available_width(), height], edit);
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (go || enter) && !self.convert_path.trim().is_empty() {
+                            let path = expand_home(self.convert_path.trim());
+                            self.start_convert(path);
+                        }
+                    });
+                });
+            });
+        ui.add_space(4.0);
     }
 
     fn style_panel(&mut self, ui: &mut egui::Ui) {
@@ -561,6 +680,8 @@ impl App {
         ui.separator();
         let resolved = self.style.resolve();
         let mut changed = false;
+        // The sliders take what the name, value and reset columns leave.
+        ui.spacing_mut().slider_width = (ui.available_width() - 200.0).max(60.0);
         egui::Grid::new("style")
             .num_columns(3)
             .spacing([8.0, 6.0])
@@ -674,39 +795,91 @@ impl App {
         }
     }
 
+    /// The preview, as large as fits, centered with its title above and
+    /// the wallpaper buttons below.
     fn preview_panel(&mut self, ui: &mut egui::Ui) {
-        let title = match self.selected_entry() {
-            Some(e) => match &e.header {
-                Some(h) => format!(
-                    "{}   ·   {}×{} cells   ·   {} frame{}   ·   {:.0} fps   ·   {}",
-                    e.name,
-                    h.cols,
-                    h.rows,
-                    h.frame_count,
-                    if h.frame_count == 1 { "" } else { "s" },
-                    h.fps(),
-                    human_size(e.bytes)
-                ),
-                None => format!("{} (unreadable)", e.name),
-            },
-            None => "Preview".into(),
-        };
-        ui.add_space(6.0);
-        ui.label(RichText::new(title).strong());
-        ui.add_space(4.0);
-
-        let avail = ui.available_size();
-        let mut size = egui::vec2(avail.x, avail.x / PREVIEW_ASPECT);
-        if size.y > avail.y {
-            size = egui::vec2(avail.y * PREVIEW_ASPECT, avail.y);
+        const HEAD: f32 = 44.0;
+        const FOOT: f32 = 52.0;
+        let area = ui.available_rect_before_wrap().shrink(8.0);
+        let room = egui::vec2(area.width(), (area.height() - HEAD - FOOT).max(60.0));
+        let mut size = egui::vec2(room.x, room.x / PREVIEW_ASPECT);
+        if size.y > room.y {
+            size = egui::vec2(room.y * PREVIEW_ASPECT, room.y);
         }
-        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-        ui.painter().rect_filled(rect, 4.0, Color32::BLACK);
+        let top = area.top() + ((area.height() - HEAD - size.y - FOOT) / 2.0).max(0.0);
+        let left = area.center().x - size.x / 2.0;
+        let head = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(size.x, HEAD));
+        let rect = egui::Rect::from_min_size(egui::pos2(left, head.bottom()), size);
+        let foot =
+            egui::Rect::from_min_size(egui::pos2(left, rect.bottom()), egui::vec2(size.x, FOOT));
 
+        let selected = self
+            .selected_entry()
+            .map(|e| (e.name.clone(), e.summary(), e.path.clone()));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(head), |ui| {
+            ui.horizontal_centered(|ui| match &selected {
+                Some((name, summary, _)) => {
+                    ui.add(egui::Label::new(RichText::new(name).heading()).truncate());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(summary).weak()).truncate());
+                    });
+                }
+                None => {
+                    ui.heading("Preview");
+                }
+            });
+        });
+
+        let response = ui.allocate_rect(rect, egui::Sense::hover());
+        ui.painter().rect_filled(rect, 6.0, Color32::BLACK);
+        self.draw_preview(ui, rect, &response);
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(foot), |ui| {
+            ui.horizontal_centered(|ui| {
+                let Some((_, _, path)) = selected else { return };
+                let is_current = self.current.as_ref() == Some(&path);
+                if is_current {
+                    ui.label(
+                        RichText::new("Your wallpaper").color(Color32::from_rgb(110, 200, 120)),
+                    );
+                } else {
+                    let button = egui::Button::new(
+                        RichText::new("Set as wallpaper")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(ui.visuals().selection.bg_fill)
+                    .min_size(egui::vec2(150.0, 30.0));
+                    if ui
+                        .add(button)
+                        .on_hover_text("Or double-click it in the list")
+                        .clicked()
+                    {
+                        self.set_wallpaper(Some(path));
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            self.current.is_some(),
+                            egui::Button::new("Remove wallpaper"),
+                        )
+                        .on_hover_text("Stop showing a wallpaper")
+                        .clicked()
+                    {
+                        self.set_wallpaper(None);
+                    }
+                });
+            });
+        });
+    }
+
+    fn draw_preview(&mut self, ui: &mut egui::Ui, rect: egui::Rect, response: &egui::Response) {
+        let size = rect.size();
         let Some(preview) = self.preview.as_mut() else {
             let msg = match &self.preview_failed {
                 Some((_, e)) => format!("Cannot preview: {e}"),
-                None => "Pick a wallpaper on the left.".into(),
+                None => "Pick a wallpaper on the left, or add one below it.".into(),
             };
             ui.painter().text(
                 rect.center(),
@@ -761,6 +934,45 @@ impl App {
             );
         }
     }
+}
+
+/// One pixel per cell of a frame a little way in, darkened by how much of
+/// the cell its glyph covers, roughly as the wallpaper looks.
+fn thumbnail(path: &Path) -> Result<egui::ColorImage> {
+    let mut reader = Reader::open(path)?;
+    let header = reader.header().clone();
+    let target = (header.frame_count / 4).min(THUMB_FRAME);
+    while reader.position() <= target {
+        if reader.next_frame()?.is_none() {
+            break;
+        }
+    }
+    let top = header.glyphs().len().saturating_sub(1).max(1) as f32;
+    let pixels = reader
+        .frame()
+        .as_chunks::<{ asciiwall_core::CELL_BYTES }>()
+        .0
+        .iter()
+        .map(|c| {
+            let k = 0.3 + 0.7 * (c[0] as f32 / top).min(1.0);
+            let f = |v: u8| (v as f32 * k) as u8;
+            Color32::from_rgb(f(c[1]), f(c[2]), f(c[3]))
+        })
+        .collect();
+    Ok(egui::ColorImage::new(
+        [header.cols as usize, header.rows as usize],
+        pixels,
+    ))
+}
+
+/// Texture coordinates that crop an image of aspect `src` to fill `dst`.
+fn cover_uv(src: f32, dst: f32) -> egui::Rect {
+    let (w, h) = if src > dst {
+        (dst / src, 1.0)
+    } else {
+        (1.0, src / dst)
+    };
+    egui::Rect::from_center_size(egui::pos2(0.5, 0.5), egui::vec2(w, h))
 }
 
 fn is_asc(path: &Path) -> bool {
