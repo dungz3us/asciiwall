@@ -1,11 +1,14 @@
 //! The wallpaper renderer: one surface per monitor, drawn on the GPU.
 //!
-//! Two windowing backends share one [`Gpu`] and one [`player::Player`]:
+//! Every wallpaper file in use has one `scene` (its clock and its cells on the
+//! GPU), shared by the screens that show it. Two windowing backends share one
+//! [`Gpu`] and the scenes:
 //!
-//! - **windowed** (winit): the preview window, and GNOME, where the asciiwall
+//! - **windowed** (winit): the preview window; GNOME, where the asciiwall
 //!   Shell extension launches the daemon with `--monitor` flags, recognizes
 //!   its windows by title (`asciiwall@<n>`, `n` = GNOME monitor index) and
-//!   pins them to the desktop background. The daemon never places them itself.
+//!   pins them to the desktop background; and macOS, where the daemon opens
+//!   one window per screen and pins it to the desktop itself (`macos`).
 //! - **layer** (Linux): compositors with the wlr layer-shell protocol (Sway,
 //!   Hyprland, KDE Plasma, ...). The daemon puts one background-layer surface
 //!   on every output itself and restarts when the config file changes.
@@ -13,10 +16,15 @@
 pub mod atlas;
 #[cfg(target_os = "linux")]
 mod layer;
+#[cfg(target_os = "macos")]
+mod macos;
 pub mod offscreen;
 mod pause;
 pub mod player;
 pub mod render;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod restart;
+mod scene;
 mod windowed;
 
 use std::path::{Path, PathBuf};
@@ -24,8 +32,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use asciiwall_core::Reader;
 
-pub use asciiwall_config::{Pause, Style};
-pub use render::{Gpu, Layout, Live, View};
+pub use asciiwall_config::{Pause, Style, Wallpapers};
+pub use render::{Gpu, Grid, Layout, Live, View};
 
 /// GPU setups to try, in order.
 #[derive(Clone, Copy)]
@@ -90,6 +98,35 @@ pub struct Output {
     /// Logical size, used as the initial window size.
     pub width: u32,
     pub height: u32,
+    /// Logical position, which tells which screen this is.
+    pub position: Option<(i32, i32)>,
+}
+
+/// A connected screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Screen {
+    /// What [`Wallpapers`] calls it: the display's UUID on macOS, which tells
+    /// even two monitors of the same model apart, and the connector (`DP-1`)
+    /// on Linux.
+    pub id: String,
+    /// What people call it.
+    pub name: String,
+    /// Logical position (y downwards) and size.
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The connected screens, the way the desktop arranges them. On macOS only
+/// the main thread can ask.
+pub fn screens() -> Result<Vec<Screen>> {
+    #[cfg(target_os = "linux")]
+    return layer::screens();
+    #[cfg(target_os = "macos")]
+    return macos::screens();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    anyhow::bail!("wallpapers are only supported on Linux and macOS")
 }
 
 #[derive(Clone, Debug)]
@@ -98,33 +135,61 @@ pub enum Mode {
     Preview,
     /// One borderless window per output, placed by the desktop (GNOME).
     Windows(Vec<Output>),
-    /// Background layer surfaces on every output (wlr layer-shell).
-    Layer,
+    /// The background of every output, placed by the daemon itself: wlr
+    /// layer-shell surfaces on Linux, desktop-level windows on macOS.
+    Desktop,
 }
 
 #[derive(Clone, Debug)]
 pub struct Options {
-    pub file: PathBuf,
+    /// The preview shows the default one.
+    pub wallpapers: Wallpapers,
     pub mode: Mode,
-    /// Override the file's frame rate.
+    /// Override the files' frame rate.
     pub fps: Option<f64>,
     pub style: Style,
-    /// Restart the process when this file changes (layer mode only).
+    /// Restart the process when this file changes (desktop mode only).
     pub watch: Option<PathBuf>,
     /// When to stop animating by itself.
     pub pause: Pause,
 }
 
 /// Runs until the windows are closed (preview) or the process is killed.
-pub fn run(opts: Options) -> Result<()> {
+pub fn run(mut opts: Options) -> Result<()> {
+    drop_unreadable(&mut opts.wallpapers)?;
     match opts.mode {
-        Mode::Layer => {
-            #[cfg(target_os = "linux")]
-            return layer::run(opts);
-            #[cfg(not(target_os = "linux"))]
-            anyhow::bail!("layer-shell wallpapers are only supported on Linux");
-        }
+        #[cfg(target_os = "linux")]
+        Mode::Desktop => layer::run(opts),
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Mode::Desktop => anyhow::bail!("wallpapers are only supported on Linux and macOS"),
         _ => windowed::run(opts),
+    }
+}
+
+/// Forgets the files that cannot be opened, so that one bad file does not take
+/// the other screens' wallpapers with it. Fails when none is left.
+fn drop_unreadable(wallpapers: &mut Wallpapers) -> Result<()> {
+    let mut failed = None;
+    let mut unreadable = |file: &Path| {
+        let e = Reader::open(file).err()?;
+        let e = e.context(format!("opening {}", file.display()));
+        eprintln!("asciiwall: {e:#}");
+        failed = Some(e);
+        Some(())
+    };
+    if let Some(file) = &wallpapers.default
+        && unreadable(file).is_some()
+    {
+        wallpapers.default = None;
+    }
+    for file in wallpapers.screens.values_mut() {
+        if !file.as_os_str().is_empty() && unreadable(file).is_some() {
+            *file = PathBuf::new();
+        }
+    }
+    match failed {
+        Some(e) if wallpapers.files().next().is_none() => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -139,14 +204,13 @@ pub fn layer_shell_available() -> bool {
 /// Tries every [`Attempt`] in order. `make` creates an instance and the
 /// surfaces to present to for the given backends.
 pub(crate) fn create_gpu(
-    header: &asciiwall_core::Header,
     style: Style,
     mut make: impl FnMut(wgpu::Backends) -> Result<(wgpu::Instance, Vec<wgpu::Surface<'static>>)>,
 ) -> Result<(wgpu::Instance, Gpu, Vec<wgpu::Surface<'static>>)> {
     let mut last_err = None;
     for backends in ATTEMPTS.iter().filter_map(|a| a.prepare()) {
         let (instance, surfaces) = make(backends)?;
-        match Gpu::new(&instance, surfaces.first(), header) {
+        match Gpu::new(&instance, surfaces.first()) {
             Ok(mut gpu) => {
                 gpu.style = style;
                 return Ok((instance, gpu, surfaces));
@@ -213,7 +277,7 @@ pub fn snapshot(file: &Path, width: u32, height: u32, style: Style, live: Live) 
     let at = live.time.max(0.0);
     let mut reader = Reader::open(file)?;
     let header = reader.header().clone();
-    let (_instance, mut gpu, _) = create_gpu(&header, style, |backends| {
+    let (_instance, mut gpu, _) = create_gpu(style, |backends| {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -224,6 +288,7 @@ pub fn snapshot(file: &Path, width: u32, height: u32, style: Style, live: Live) 
     for _ in 0..=index {
         reader.next_frame()?.context("file has no frames")?;
     }
-    gpu.upload(reader.frame());
-    gpu.snapshot(width, height, Live { time: at, ..live })
+    let grid = Grid::new(&gpu, &header);
+    gpu.upload(&grid, reader.frame());
+    gpu.snapshot(&grid, width, height, Live { time: at, ..live })
 }

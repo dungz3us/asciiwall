@@ -44,7 +44,7 @@ pub fn install(binary: &Path) -> Result<()> {
         println!("extension marked as enabled.");
         println!("GNOME only discovers new extensions at login: log out and back in once.");
     }
-    if config::Config::load()?.wallpaper.is_none() {
+    if config::Config::load()?.wallpapers.files().next().is_none() {
         println!("\nnext: asciiwall set <image, video or .asc file>");
     }
     Ok(())

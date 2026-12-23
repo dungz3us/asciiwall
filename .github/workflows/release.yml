@@ -5,7 +5,8 @@
 #             was already released (bump [workspace.package] version first)
 #
 # Binaries are built in Ubuntu 22.04 so they run on any distro with
-# glibc 2.35 or newer (what the build links against today; the GUI needs 2.35).
+# glibc 2.35 or newer (what the build links against today; the GUI needs 2.35),
+# and on an Apple silicon runner for macOS 11 or newer.
 name: Release
 
 on:
@@ -72,13 +73,56 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: dist
+          name: dist-linux
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  build-macos:
+    needs: ci
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Update Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-macos-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-macos-cargo-
+
+      - name: Build
+        run: cargo build --release --locked --bin asciiwall --bin asciiwall-tui --bin asciiwall-gui
+
+      - name: Package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          test -n "$version"
+          name="asciiwall-$version-aarch64-macos"
+          mkdir -p "dist/$name"
+          cp target/release/asciiwall target/release/asciiwall-tui target/release/asciiwall-gui \
+             README.md LICENSE-APACHE LICENSE-MIT "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-macos
           path: |
             dist/*.tar.gz
             dist/*.sha256
 
   publish:
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -89,7 +133,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: dist
+          pattern: dist-*
+          merge-multiple: true
           path: dist
 
       - name: Publish beta

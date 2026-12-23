@@ -1,6 +1,7 @@
 mod gnome;
 mod install;
 mod lockscreen;
+mod macos;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,8 @@ use asciiwall_core::{DEFAULT_CHARSET, Header, Reader};
 use clap::builder::BoolishValueParser;
 use clap::{Args, Parser, Subcommand};
 
-use asciiwall_config::{self as config, Config, Pause, Style, StyleConfig};
+use asciiwall_config::{self as config, Config, Pause, Style, StyleConfig, Wallpapers};
+use asciiwall_daemon::Screen;
 
 #[derive(Parser)]
 #[command(
@@ -43,6 +45,10 @@ enum Command {
     Set {
         /// An image, a video or an .asc file
         input: PathBuf,
+        /// Only on this screen: its name or number from `asciiwall screens`
+        /// [default: every screen]
+        #[arg(short, long)]
+        screen: Option<String>,
         /// Width in characters when converting
         #[arg(short, long, default_value_t = 200)]
         cols: u16,
@@ -50,7 +56,13 @@ enum Command {
         convert: ConvertArgs,
     },
     /// Remove the desktop wallpaper
-    Unset,
+    Unset {
+        /// Only from this screen: its name or number from `asciiwall screens`
+        #[arg(short, long)]
+        screen: Option<String>,
+    },
+    /// List the connected screens and what they show
+    Screens,
     /// Change how the wallpaper is drawn (saved; applies immediately)
     Style {
         #[command(flatten)]
@@ -61,7 +73,7 @@ enum Command {
     },
     /// Choose when the wallpaper pauses by itself (saved; applies immediately)
     AutoPause {
-        /// Pause while windows cover every monitor (GNOME): on or off
+        /// Pause while windows cover every monitor: on or off
         #[arg(long, value_parser = BoolishValueParser::new())]
         covered: Option<bool>,
         /// Pause while running on battery: on or off
@@ -106,11 +118,11 @@ enum Command {
     /// Show information about an .asc file
     Info { file: PathBuf },
     /// Run the wallpaper renderer. Without --monitor it draws on every output
-    /// itself (Sway, Hyprland, KDE Plasma, ... via wlr layer-shell); start it
-    /// from your compositor's autostart
+    /// itself: on macOS (`install` makes launchd run it), and on Sway,
+    /// Hyprland, KDE Plasma, ... (start it from your compositor's autostart)
     Daemon {
-        /// Wallpaper window for a monitor: INDEX:WIDTHxHEIGHT (repeatable;
-        /// used by the GNOME extension)
+        /// Wallpaper window for a monitor: INDEX:WIDTHxHEIGHT[@X,Y]
+        /// (repeatable; used by the GNOME extension)
         #[arg(long = "monitor", value_parser = parse_monitor)]
         monitors: Vec<asciiwall_daemon::Output>,
         /// Show this file instead of the configured wallpaper
@@ -118,7 +130,7 @@ enum Command {
         file: Option<PathBuf>,
     },
     /// Install the programs next to this one into ~/.local/bin, add the app
-    /// to the menu and set the wallpaper up for this desktop (also updates)
+    /// to the menu (macOS: ~/Applications) and set the wallpaper up for this desktop (also updates)
     Install,
     /// Remove what `install` added
     Uninstall {
@@ -176,6 +188,10 @@ struct ConvertArgs {
     /// Bright glyphs for dark pixels (light backgrounds)
     #[arg(long)]
     invert: bool,
+    /// Keep the source's brightness; dark and strongly colored sources are
+    /// brightened otherwise
+    #[arg(long)]
+    no_auto_brightness: bool,
     /// Bits per color channel, 1-8 (fewer = smaller file)
     #[arg(long, default_value_t = 6)]
     color_bits: u8,
@@ -302,6 +318,7 @@ impl ConvertArgs {
             cell_aspect: self.cell_aspect,
             color_bits: self.color_bits,
             invert: self.invert,
+            auto_brightness: !self.no_auto_brightness,
             max_seconds: self.max_seconds,
             level: self.level,
         }
@@ -319,14 +336,86 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
 }
 
 fn parse_monitor(s: &str) -> Result<asciiwall_daemon::Output, String> {
-    let (index, size) = s.split_once(':').ok_or("expected INDEX:WIDTHxHEIGHT")?;
+    let (index, rest) = s
+        .split_once(':')
+        .ok_or("expected INDEX:WIDTHxHEIGHT[@X,Y]")?;
+    let (size, position) = match rest.split_once('@') {
+        Some((size, at)) => {
+            let at = at.split_once(',').ok_or("expected X,Y after @")?;
+            let number = |s: &str| s.parse().map_err(|_| "bad position");
+            (size, Some((number(at.0)?, number(at.1)?)))
+        }
+        None => (rest, None),
+    };
     let (width, height) = parse_size(size)?;
     let index = index.parse().map_err(|_| "bad monitor index")?;
     Ok(asciiwall_daemon::Output {
         index,
         width,
         height,
+        position,
     })
+}
+
+/// A screen the user picked, connected or not.
+#[derive(Debug, PartialEq)]
+struct Pick {
+    id: String,
+    name: String,
+}
+
+impl Pick {
+    /// The screen that `wanted` means.
+    fn find(wanted: &str, configured: &Wallpapers) -> Result<Pick> {
+        match asciiwall_daemon::screens() {
+            Ok(screens) => pick_screen(wanted, &screens, configured),
+            // Not in a graphical session: take it literally.
+            Err(_) => Ok(Pick {
+                id: wanted.into(),
+                name: wanted.into(),
+            }),
+        }
+    }
+}
+
+/// A number in the list, or a name or id in any case. Screens that are
+/// unplugged but configured can be picked by id.
+fn pick_screen(wanted: &str, screens: &[Screen], configured: &Wallpapers) -> Result<Pick> {
+    let is = |s: &str| s.to_lowercase() == wanted.to_lowercase();
+    let number = wanted.parse::<usize>().ok();
+    let connected = number
+        .and_then(|n| screens.get(n.checked_sub(1)?))
+        .or_else(|| screens.iter().find(|s| is(&s.name) || is(&s.id)))
+        .map(|s| (&s.id, &s.name));
+    let unplugged = || configured.screens.keys().find(|id| is(id));
+    let found = connected.or_else(|| unplugged().map(|id| (id, id)));
+    let found = found.map(|(id, name)| Pick {
+        id: id.clone(),
+        name: name.clone(),
+    });
+    found.with_context(|| {
+        let list: Vec<_> = screens
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("\n  {}  {}", i + 1, s.name))
+            .collect();
+        format!("no screen {wanted:?}; connected are:{}", list.concat())
+    })
+}
+
+fn print_screens(screens: &[Screen], wallpapers: &Wallpapers) {
+    let width = |f: fn(&Screen) -> usize| screens.iter().map(f).max().unwrap_or(0);
+    let name_width = width(|s| s.name.chars().count());
+    for (i, s) in screens.iter().enumerate() {
+        let file = wallpapers.on(Some(&s.id));
+        println!(
+            "{}  {:name_width$}  {:>9}  {}",
+            i + 1,
+            s.name,
+            format!("{}x{}", s.width, s.height),
+            file.map_or("nothing".into(), |f| f.display().to_string())
+        );
+    }
 }
 
 fn main() -> Result<()> {
@@ -344,9 +433,15 @@ fn main() -> Result<()> {
         }
         Command::Set {
             input,
+            screen,
             cols,
             convert,
         } => {
+            // Before a conversion that may take a while.
+            let mut config = Config::load()?;
+            let screen = screen
+                .map(|s| Pick::find(&s, &config.wallpapers))
+                .transpose()?;
             let file = if is_asc(&input) {
                 input
                     .canonicalize()
@@ -360,16 +455,29 @@ fn main() -> Result<()> {
                 output
             };
             Reader::open(&file)?;
-            let mut config = Config::load()?;
-            config.wallpaper = Some(file.clone());
+            let id = screen.as_ref().map(|s| s.id.as_str());
+            config.wallpapers.set(id, Some(file.clone()));
             config.save()?;
-            println!("wallpaper set to {}", file.display());
+            match screen {
+                Some(s) => println!("wallpaper of {} set to {}", s.name, file.display()),
+                None => println!("wallpaper set to {}", file.display()),
+            }
         }
-        Command::Unset => {
+        Command::Unset { screen } => {
             let mut config = Config::load()?;
-            config.wallpaper = None;
+            let screen = screen
+                .map(|s| Pick::find(&s, &config.wallpapers))
+                .transpose()?;
+            let id = screen.as_ref().map(|s| s.id.as_str());
+            config.wallpapers.set(id, None);
             config.save()?;
-            println!("wallpaper removed");
+            match screen {
+                Some(s) => println!("wallpaper of {} removed", s.name),
+                None => println!("wallpaper removed"),
+            }
+        }
+        Command::Screens => {
+            print_screens(&asciiwall_daemon::screens()?, &Config::load()?.wallpapers)
         }
         Command::Style { style, reset } => {
             let mut config = Config::load()?;
@@ -402,7 +510,7 @@ fn main() -> Result<()> {
         }
         Command::Preview { file, fps, style } => {
             asciiwall_daemon::run(asciiwall_daemon::Options {
-                file,
+                wallpapers: Wallpapers::everywhere(file),
                 mode: asciiwall_daemon::Mode::Preview,
                 fps,
                 style: style.resolve()?,
@@ -430,30 +538,29 @@ fn main() -> Result<()> {
         Command::Daemon { monitors, file } => {
             let standalone = monitors.is_empty();
             let mut config = Config::load()?;
-            let file = match (file, config.wallpaper.take()) {
-                (Some(f), _) | (None, Some(f)) => f,
-                (None, None) if standalone => {
-                    // Nothing runs us again later, so wait for `asciiwall set`.
-                    eprintln!(
-                        "asciiwall: no wallpaper set yet; waiting for `asciiwall set <file>`"
-                    );
-                    config = wait_for_wallpaper()?;
-                    config.wallpaper.take().expect("waited for it")
-                }
-                (None, None) => {
+            if let Some(file) = file {
+                config.wallpapers = Wallpapers::everywhere(file);
+            }
+            if config.wallpapers.files().next().is_none() {
+                if !standalone {
                     // Exit 0: the GNOME extension treats this as "nothing to show".
                     eprintln!("asciiwall: no wallpaper set (use `asciiwall set <file>`)");
                     return Ok(());
                 }
-            };
+                // Nothing runs us again later, so wait for `asciiwall set`.
+                eprintln!("asciiwall: no wallpaper set yet; waiting for `asciiwall set <file>`");
+                config = wait_for_wallpaper()?;
+            }
             let style = config.style.resolve();
             let mode = if standalone {
-                asciiwall_daemon::Mode::Layer
+                asciiwall_daemon::Mode::Desktop
             } else {
                 // GNOME: the lock screen shows the background picture, not us.
                 let size = monitors.iter().map(|m| (m.width, m.height)).max();
-                if let Some(size) = size.filter(|_| config.lock_screen.unwrap_or(true)) {
-                    let file = file.clone();
+                let file = config.wallpapers.files().next().map(PathBuf::from);
+                if config.lock_screen.unwrap_or(true)
+                    && let (Some(size), Some(file)) = (size, file)
+                {
                     std::thread::spawn(move || {
                         if let Err(e) = lockscreen::update(&file, style, size) {
                             eprintln!("asciiwall: lock screen image not updated: {e:#}");
@@ -463,7 +570,7 @@ fn main() -> Result<()> {
                 asciiwall_daemon::Mode::Windows(monitors)
             };
             asciiwall_daemon::run(asciiwall_daemon::Options {
-                file,
+                wallpapers: config.wallpapers,
                 mode,
                 fps: config.fps,
                 style,
@@ -503,7 +610,7 @@ fn wait_for_wallpaper() -> Result<Config> {
     loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
         let config = Config::load()?;
-        if config.wallpaper.is_some() {
+        if config.wallpapers.files().next().is_some() {
             return Ok(config);
         }
     }
@@ -611,7 +718,35 @@ mod tests {
     fn parses_monitors() {
         let m = parse_monitor("1:2560x1440").unwrap();
         assert_eq!((m.index, m.width, m.height), (1, 2560, 1440));
+        assert_eq!(m.position, None);
+        let m = parse_monitor("0:1080x1920@-1080,-240").unwrap();
+        assert_eq!((m.width, m.position), (1080, Some((-1080, -240))));
+        assert!(parse_monitor("0:1080x1920@7").is_err());
         assert!(parse_monitor("1x2").is_err());
         assert!(parse_size("0x10").is_err());
+    }
+
+    #[test]
+    fn screens_are_found_by_number_and_name() {
+        let screen = |id: &str, name: &str| Screen {
+            id: id.into(),
+            name: name.into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let screens = [screen("AA-11", "LG (2)"), screen("DP-1", "DP-1")];
+        let mut configured = Wallpapers::default();
+        configured.set(Some("Projector"), Some("/a.asc".into()));
+        let pick = |s: &str| pick_screen(s, &screens, &configured);
+        assert_eq!(pick("2").unwrap().id, "DP-1");
+        assert_eq!(pick("lg (2)").unwrap().id, "AA-11");
+        assert_eq!(pick("aa-11").unwrap().name, "LG (2)");
+        assert_eq!(pick("projector").unwrap().id, "Projector");
+        for wrong in ["0", "3", "LG"] {
+            let e = pick(wrong).unwrap_err().to_string();
+            assert!(e.contains("2  DP-1"), "{e}");
+        }
     }
 }

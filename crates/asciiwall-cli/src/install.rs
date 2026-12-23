@@ -11,7 +11,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail, ensure};
 use asciiwall_config as config;
 
-use crate::gnome;
+use crate::{gnome, macos};
 
 /// Installed programs; only the first is required.
 const PROGRAMS: [&str; 3] = ["asciiwall", "asciiwall-tui", "asciiwall-gui"];
@@ -19,6 +19,14 @@ const PROGRAMS: [&str; 3] = ["asciiwall", "asciiwall-tui", "asciiwall-gui"];
 /// this entry (icon in the dock, name in the window list).
 const APP_ID: &str = "asciiwall";
 const ICON_SVG: &str = include_str!("../assets/asciiwall.svg");
+/// What release files for this computer are called, after the version.
+const PLATFORM: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    Some("x86_64-linux")
+} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    Some("aarch64-macos")
+} else {
+    None
+};
 
 /// Where everything goes.
 struct Paths {
@@ -47,6 +55,7 @@ impl Paths {
 
 #[derive(Debug, PartialEq)]
 enum Desktop {
+    MacOs,
     Gnome,
     Kde,
     /// Another compositor with wlr layer-shell (Sway, Hyprland, river, ...).
@@ -56,6 +65,9 @@ enum Desktop {
 }
 
 fn detect_desktop() -> Desktop {
+    if cfg!(target_os = "macos") {
+        return Desktop::MacOs;
+    }
     let name = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let has = |d: &str| name.split(':').any(|p| p.eq_ignore_ascii_case(d));
     if has("GNOME") {
@@ -73,11 +85,21 @@ pub fn install() -> Result<()> {
     let exe = std::env::current_exe()?.canonicalize()?;
     let source = exe.parent().context("this binary has no directory")?;
     let paths = Paths::new()?;
-    install_files(source, &paths)?;
+    let desktop = detect_desktop();
+    install_programs(source, &paths.bin)?;
+    let gui = paths.bin.join("asciiwall-gui");
+    if gui.is_file() {
+        if desktop == Desktop::MacOs {
+            macos::install_app(&macos::Paths::new()?, &gui)?;
+        } else {
+            add_menu_entry(&paths, &gui)?;
+        }
+    }
 
     let asciiwall = paths.bin.join("asciiwall");
     println!();
-    match detect_desktop() {
+    match desktop {
+        Desktop::MacOs => macos::install_agent(&macos::Paths::new()?, &asciiwall)?,
         Desktop::Gnome => {
             gnome::install(&asciiwall)?;
             // A running daemon restarts (on the new binary) when the config
@@ -87,7 +109,7 @@ pub fn install() -> Result<()> {
             }
         }
         Desktop::Kde => {
-            write(&paths.autostart, &autostart_entry(&asciiwall))?;
+            write(&paths.autostart, autostart_entry(&asciiwall))?;
             println!(
                 "added {} so the wallpaper starts at login",
                 paths.autostart.display()
@@ -114,27 +136,28 @@ pub fn install() -> Result<()> {
         }
     }
 
+    let (install_ffmpeg, profile) = if cfg!(target_os = "macos") {
+        ("brew install ffmpeg", "~/.zprofile")
+    } else {
+        ("sudo apt install ffmpeg", "~/.profile")
+    };
     if find_in_path("ffmpeg").is_none() {
         println!("\nnote: converting videos and images needs ffmpeg, which is not installed");
-        println!("      (e.g. sudo apt install ffmpeg)");
+        println!("      (e.g. {install_ffmpeg})");
     }
     if !on_path(&paths.bin) {
         println!(
-            "\nnote: {} is not on your PATH; add it, e.g. in ~/.profile:",
+            "\nnote: {} is not on your PATH; add it, e.g. in {profile}:",
             paths.bin.display()
         );
         println!("      export PATH=\"$HOME/.local/bin:$PATH\"");
     }
-    println!(
-        "\nnext: open \"asciiwall\" from the app menu, or run: asciiwall set <video or image>"
-    );
+    println!("\nnext: open the asciiwall app, or run: asciiwall set <video or image>");
     Ok(())
 }
 
-/// Copies the programs and writes the menu entry and icon.
-fn install_files(source: &Path, paths: &Paths) -> Result<()> {
-    std::fs::create_dir_all(&paths.bin)
-        .with_context(|| format!("creating {}", paths.bin.display()))?;
+fn install_programs(source: &Path, bin: &Path) -> Result<()> {
+    std::fs::create_dir_all(bin).with_context(|| format!("creating {}", bin.display()))?;
     for name in PROGRAMS {
         let src = source.join(name);
         if !src.is_file() {
@@ -142,7 +165,7 @@ fn install_files(source: &Path, paths: &Paths) -> Result<()> {
             println!("skipped {name} (not in {})", source.display());
             continue;
         }
-        let dst = paths.bin.join(name);
+        let dst = bin.join(name);
         if same_file(&src, &dst) {
             println!("{} is already in place", dst.display());
             continue;
@@ -150,23 +173,28 @@ fn install_files(source: &Path, paths: &Paths) -> Result<()> {
         copy_executable(&src, &dst)?;
         println!("installed {}", dst.display());
     }
+    Ok(())
+}
 
-    let gui = paths.bin.join("asciiwall-gui");
-    if gui.is_file() {
-        write(&paths.icon, ICON_SVG)?;
-        write(&paths.desktop_file, &app_entry(&gui))?;
-        println!("added asciiwall to the application menu");
-        // Best effort: menus usually notice new files by themselves.
-        let applications = paths.desktop_file.parent().expect("has a parent");
-        let _ = Command::new("update-desktop-database")
-            .arg(applications)
-            .output();
-    }
+/// Writes the menu entry and icon.
+fn add_menu_entry(paths: &Paths, gui: &Path) -> Result<()> {
+    write(&paths.icon, ICON_SVG)?;
+    write(&paths.desktop_file, app_entry(gui))?;
+    println!("added asciiwall to the application menu");
+    // Best effort: menus usually notice new files by themselves.
+    let applications = paths.desktop_file.parent().expect("has a parent");
+    let _ = Command::new("update-desktop-database")
+        .arg(applications)
+        .output();
     Ok(())
 }
 
 pub fn uninstall(purge: bool) -> Result<()> {
     let paths = Paths::new()?;
+    let desktop = detect_desktop();
+    if desktop == Desktop::MacOs {
+        macos::uninstall(&macos::Paths::new()?)?;
+    }
     if gnome::is_installed() {
         gnome::uninstall()?;
     }
@@ -178,7 +206,9 @@ pub fn uninstall(purge: bool) -> Result<()> {
     }
     if purge {
         let data = config::data_dir()?;
-        reset_gnome_background(&data);
+        if desktop != Desktop::MacOs {
+            reset_gnome_background(&data);
+        }
         for dir in [
             config::config_path()?.parent().map(Path::to_path_buf),
             Some(data),
@@ -195,7 +225,7 @@ pub fn uninstall(purge: bool) -> Result<()> {
     } else {
         println!("kept your settings and converted wallpapers (--purge removes them)");
     }
-    if !matches!(detect_desktop(), Desktop::Gnome) {
+    if !matches!(desktop, Desktop::Gnome | Desktop::MacOs) {
         println!("a running `asciiwall daemon` keeps going until you log out");
     }
     Ok(())
@@ -227,7 +257,9 @@ struct Release {
 }
 
 pub fn update(check_only: bool, beta: bool, force: bool) -> Result<()> {
-    let release = latest_release(beta)?;
+    let platform =
+        PLATFORM.context("releases are only built for x86_64 Linux and Apple silicon Macs")?;
+    let release = latest_release(beta, platform)?;
     let current = env!("CARGO_PKG_VERSION");
     let channel = if beta { "beta" } else { "stable" };
     let newer = version_key(&release.version) > version_key(current);
@@ -249,10 +281,6 @@ pub fn update(check_only: bool, beta: bool, force: bool) -> Result<()> {
         );
         return Ok(());
     }
-    ensure!(
-        cfg!(all(target_os = "linux", target_arch = "x86_64")),
-        "releases are only built for x86_64 Linux"
-    );
 
     let dir = std::env::temp_dir().join(format!("asciiwall-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -266,10 +294,13 @@ pub fn update(check_only: bool, beta: bool, force: bool) -> Result<()> {
             .with_context(|| format!("downloading {url}"))?;
         }
         let sums = release.checksum.rsplit('/').next().unwrap_or_default();
-        run(Command::new("sha256sum")
-            .args(["--quiet", "-c", sums])
-            .current_dir(&dir))
-        .context("the download is damaged (checksum mismatch)")?;
+        let mut check = if cfg!(target_os = "macos") {
+            Command::new("shasum")
+        } else {
+            Command::new("sha256sum")
+        };
+        run(check.args(["--quiet", "-c", sums]).current_dir(&dir))
+            .context("the download is damaged (checksum mismatch)")?;
         let tarball = release.tarball.rsplit('/').next().unwrap_or_default();
         run(Command::new("tar")
             .args(["-xzf", tarball])
@@ -286,7 +317,7 @@ pub fn update(check_only: bool, beta: bool, force: bool) -> Result<()> {
     result
 }
 
-fn latest_release(beta: bool) -> Result<Release> {
+fn latest_release(beta: bool, platform: &str) -> Result<Release> {
     let repo = env!("CARGO_PKG_REPOSITORY")
         .trim_end_matches('/')
         .strip_prefix("https://github.com/")
@@ -305,10 +336,13 @@ fn latest_release(beta: bool) -> Result<Release> {
         "could not reach GitHub: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    parse_release(&out.stdout)
+    parse_release(&out.stdout, platform)
 }
 
-fn parse_release(json: &[u8]) -> Result<Release> {
+/// Picks the files for `platform`: asciiwall-<version>-<platform>.tar.gz and
+/// its .sha256.
+fn parse_release(json: &[u8], platform: &str) -> Result<Release> {
+    let suffix = format!("-{platform}.tar.gz");
     let v: serde_json::Value =
         serde_json::from_slice(json).context("unexpected reply from GitHub")?;
     let urls: Vec<&str> = v["assets"]
@@ -319,17 +353,16 @@ fn parse_release(json: &[u8]) -> Result<Release> {
         .collect();
     let tarball = urls
         .iter()
-        .find(|u| u.ends_with("-x86_64-linux.tar.gz"))
-        .context("the release has no Linux build")?;
+        .find(|u| u.ends_with(&suffix))
+        .with_context(|| format!("the release has no {platform} build"))?;
     let checksum = urls
         .iter()
         .find(|u| **u == format!("{tarball}.sha256"))
         .context("the release has no checksum")?;
-    // asciiwall-<version>-x86_64-linux.tar.gz
     let file = tarball.rsplit('/').next().unwrap_or_default();
     let version = file
         .strip_prefix("asciiwall-")
-        .and_then(|f| f.strip_suffix("-x86_64-linux.tar.gz"))
+        .and_then(|f| f.strip_suffix(&suffix))
         .context("unexpected file name in the release")?;
     Ok(Release {
         version: version.to_string(),
@@ -395,7 +428,7 @@ fn exec_quote(path: &Path) -> String {
 
 /// Copies through a temporary file and renames it into place, which works
 /// even while the old program is running.
-fn copy_executable(src: &Path, dst: &Path) -> Result<()> {
+pub fn copy_executable(src: &Path, dst: &Path) -> Result<()> {
     let name = dst.file_name().context("no file name")?.to_string_lossy();
     let tmp = dst.with_file_name(format!(".{name}.new"));
     std::fs::copy(src, &tmp).with_context(|| format!("copying {}", src.display()))?;
@@ -403,14 +436,14 @@ fn copy_executable(src: &Path, dst: &Path) -> Result<()> {
     std::fs::rename(&tmp, dst).with_context(|| format!("replacing {}", dst.display()))
 }
 
-fn write(path: &Path, contents: &str) -> Result<()> {
+pub fn write(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(path, contents).with_context(|| format!("writing {}", path.display()))
 }
 
-fn remove(path: &Path) -> Result<()> {
+pub fn remove(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => {
             println!("removed {}", path.display());
@@ -438,7 +471,7 @@ fn on_path(dir: &Path) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| same_file(&d, dir)))
 }
 
-fn run(cmd: &mut Command) -> Result<()> {
+pub fn run(cmd: &mut Command) -> Result<()> {
     let program = cmd.get_program().to_string_lossy().into_owned();
     let out = cmd.output().map_err(|e| match e.kind() {
         ErrorKind::NotFound => anyhow::anyhow!("{program} is not installed"),
@@ -485,13 +518,17 @@ mod tests {
     #[test]
     fn release_json_is_parsed() {
         let json = br#"{"tag_name":"v0.2.0","assets":[
+            {"browser_download_url":"https://x/v0.2.0/asciiwall-0.2.0-aarch64-macos.tar.gz"},
+            {"browser_download_url":"https://x/v0.2.0/asciiwall-0.2.0-aarch64-macos.tar.gz.sha256"},
             {"browser_download_url":"https://x/v0.2.0/asciiwall-0.2.0-x86_64-linux.tar.gz.sha256"},
             {"browser_download_url":"https://x/v0.2.0/asciiwall-0.2.0-x86_64-linux.tar.gz"}]}"#;
-        let r = parse_release(json).unwrap();
-        assert_eq!(r.version, "0.2.0");
-        assert!(r.tarball.ends_with(".tar.gz"));
-        assert_eq!(r.checksum, format!("{}.sha256", r.tarball));
-        assert!(parse_release(br#"{"assets":[]}"#).is_err());
+        for platform in ["x86_64-linux", "aarch64-macos"] {
+            let r = parse_release(json, platform).unwrap();
+            assert_eq!(r.version, "0.2.0");
+            assert!(r.tarball.ends_with(&format!("-{platform}.tar.gz")));
+            assert_eq!(r.checksum, format!("{}.sha256", r.tarball));
+            assert!(parse_release(br#"{"assets":[]}"#, platform).is_err());
+        }
     }
 
     #[test]
@@ -509,7 +546,8 @@ mod tests {
             icon: root.join("share/icons/asciiwall.svg"),
             autostart: root.join("autostart/asciiwall-daemon.desktop"),
         };
-        install_files(&source, &paths).unwrap();
+        install_programs(&source, &paths.bin).unwrap();
+        add_menu_entry(&paths, &paths.bin.join("asciiwall-gui")).unwrap();
         let installed = paths.bin.join("asciiwall");
         assert_eq!(std::fs::read_to_string(&installed).unwrap(), "v1");
         let mode = std::fs::metadata(&installed).unwrap().permissions().mode();
@@ -531,10 +569,10 @@ mod tests {
 
         // Reinstalling replaces the program.
         std::fs::write(source.join("asciiwall"), "v2").unwrap();
-        install_files(&source, &paths).unwrap();
+        install_programs(&source, &paths.bin).unwrap();
         assert_eq!(std::fs::read_to_string(&installed).unwrap(), "v2");
         // Installing from the bin directory itself copies nothing.
-        install_files(&paths.bin, &paths).unwrap();
+        install_programs(&paths.bin, &paths.bin).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

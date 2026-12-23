@@ -5,6 +5,12 @@
 //! The preview is drawn by the wallpaper's own renderer (off-screen), so
 //! it shows the effects, including the mouse glow when hovered.
 
+mod ambient;
+mod library;
+mod theme;
+mod views;
+mod widgets;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -12,44 +18,56 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use asciiwall_config::{self as config, Config, PauseConfig, Style, StyleConfig};
-use asciiwall_core::{Header, Reader};
+use asciiwall_config::{self as config, Config, PauseConfig, Style, StyleConfig, Wallpapers};
+use asciiwall_daemon::Screen;
 use asciiwall_daemon::offscreen::Offscreen;
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Key, Ui};
+
+use ambient::Ambient;
+use library::Entry;
 
 /// Width of the grid for files converted here (same as `asciiwall set`).
 const CONVERT_COLS: u16 = 200;
 /// Edits are saved this long after the last change, so dragging a slider
 /// does not restart the wallpaper on every step.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
-/// The preview is shaped like a typical monitor.
-const PREVIEW_ASPECT: f32 = 16.0 / 9.0;
-/// Upper bound on preview pixels, to keep the read-back cheap.
-const PREVIEW_MAX_WIDTH: f32 = 1600.0;
-/// List thumbnails, in points (16:9 like the preview).
-const THUMB: egui::Vec2 = egui::vec2(112.0, 63.0);
-/// Thumbnails show at most this many frames in: the first ones are often
-/// black, and every frame before it has to be decoded.
-const THUMB_FRAME: u32 = 90;
-/// Width of the side panels. Fixed: a resizable panel grows with anything
-/// that overflows it.
-const FILES_WIDTH: f32 = 280.0;
-const STYLE_WIDTH: f32 = 310.0;
+/// Width of the settings column. Fixed: a resizable panel grows with
+/// anything that overflows it.
+const SETTINGS_WIDTH: f32 = 316.0;
+/// How long messages stay.
+const INFO_TIME: Duration = Duration::from_millis(3500);
+const ERROR_TIME: Duration = Duration::from_secs(12);
+/// What the file dialog offers; ffmpeg reads more than this, and anything
+/// can be dropped on the window.
+const MEDIA: [&str; 24] = [
+    "mp4", "mov", "mkv", "webm", "avi", "m4v", "mpg", "mpeg", "ts", "flv", "wmv", "ogv", "3gp",
+    "gif", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "heic", "avif", "asc",
+];
 
 fn main() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("asciiwall")
+        .with_app_id("asciiwall")
+        .with_inner_size([1240.0, 800.0])
+        .with_min_inner_size([960.0, 600.0])
+        .with_drag_and_drop(true);
+    if cfg!(target_os = "macos") {
+        viewport = viewport
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("asciiwall")
-            .with_app_id("asciiwall")
-            .with_inner_size([1200.0, 720.0])
-            .with_min_inner_size([960.0, 560.0])
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
         "asciiwall",
         options,
-        Box::new(|_cc| Ok(Box::new(App::new()))),
+        Box::new(|cc| {
+            theme::install(&cc.egui_ctx);
+            Ok(Box::new(App::new()))
+        }),
     )
 }
 
@@ -139,65 +157,8 @@ const FIELDS: [Field; 8] = [
     },
 ];
 const BOLD_FIELD: usize = 2;
-
-/// A wallpaper file on disk.
-struct Entry {
-    path: PathBuf,
-    name: String,
-    header: Option<Header>,
-    bytes: u64,
-    /// A frame as one pixel per cell, uploaded on first use.
-    thumb: Option<egui::ColorImage>,
-    texture: Option<egui::TextureHandle>,
-}
-
-impl Entry {
-    fn load(path: PathBuf) -> Self {
-        let name = path.file_stem().map_or_else(
-            || path.display().to_string(),
-            |s| s.to_string_lossy().into(),
-        );
-        let header = Reader::open(&path).ok().map(|r| r.header().clone());
-        let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
-        let thumb = thumbnail(&path).ok();
-        Entry {
-            path,
-            name,
-            header,
-            bytes,
-            thumb,
-            texture: None,
-        }
-    }
-
-    fn texture(&mut self, ctx: &egui::Context) -> Option<&egui::TextureHandle> {
-        if self.texture.is_none()
-            && let Some(image) = self.thumb.take()
-        {
-            let name = format!("thumb:{}", self.path.display());
-            self.texture = Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR));
-        }
-        self.texture.as_ref()
-    }
-
-    /// "320×90 cells · 754 frames · 30 fps · 9.3 MiB"
-    fn summary(&self) -> String {
-        let Some(h) = &self.header else {
-            return "cannot be read".into();
-        };
-        let mut parts = vec![format!("{}×{} cells", h.cols, h.rows)];
-        parts.push(if h.frame_count == 1 {
-            "still image".into()
-        } else {
-            format!("{} frames", h.frame_count)
-        });
-        if h.frame_count > 1 {
-            parts.push(format!("{:.0} fps", h.fps()));
-        }
-        parts.push(human_size(self.bytes));
-        parts.join("  ·  ")
-    }
-}
+/// The fields from here on are effects, off by default.
+const EFFECTS: usize = 3;
 
 /// A conversion running on a background thread.
 struct Job {
@@ -210,23 +171,41 @@ struct Preview {
     path: PathBuf,
     renderer: Offscreen,
     texture: Option<egui::TextureHandle>,
+    ambient: Ambient,
+}
+
+/// A short message over the preview.
+struct Toast {
+    text: String,
+    error: bool,
+    until: Instant,
 }
 
 struct App {
     entries: Vec<Entry>,
+    /// `.asc` files opened from outside the data directory.
+    extra: Vec<PathBuf>,
     selected: Option<usize>,
-    /// The configured wallpaper, marked in the list.
-    current: Option<PathBuf>,
+    /// Bring the selected thumbnail into view.
+    reveal_selected: bool,
+    /// What the screens show, marked in the library.
+    wallpapers: Wallpapers,
+    /// The connected screens; empty when the desktop does not tell.
+    screens: Vec<Screen>,
+    /// The id of the screen to set wallpapers on; `None` = all of them.
+    target: Option<String>,
     style: StyleConfig,
     pause: PauseConfig,
     lock_screen: Option<bool>,
     preview: Option<Preview>,
     /// The file the preview could not open, and why.
     preview_failed: Option<(PathBuf, String)>,
-    convert_path: String,
+    /// The open file dialog; `None` arrives when it is cancelled.
+    picking: Option<mpsc::Receiver<Option<PathBuf>>>,
     job: Option<Job>,
     save_at: Option<Instant>,
-    status: Option<(String, bool)>,
+    toast: Option<Toast>,
+    focused: bool,
 }
 
 impl App {
@@ -234,60 +213,103 @@ impl App {
         let config = Config::load().unwrap_or_default();
         let mut app = App {
             entries: Vec::new(),
+            extra: Vec::new(),
             selected: None,
-            current: config.wallpaper.clone(),
+            reveal_selected: true,
+            wallpapers: config.wallpapers,
+            screens: asciiwall_daemon::screens().unwrap_or_default(),
+            target: None,
             style: config.style,
             pause: config.pause,
             lock_screen: config.lock_screen,
             preview: None,
             preview_failed: None,
-            convert_path: String::new(),
+            picking: None,
             job: None,
             save_at: None,
-            status: None,
+            toast: None,
+            focused: true,
         };
-        app.rescan(config.wallpaper);
+        let shown = app.wallpapers.files().next().map(PathBuf::from);
+        app.rescan(shown);
         app
     }
 
-    fn info(&mut self, msg: impl Into<String>) {
-        self.status = Some((msg.into(), false));
+    fn info(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            error: false,
+            until: Instant::now() + INFO_TIME,
+        });
     }
 
-    fn error(&mut self, msg: impl Into<String>) {
-        self.status = Some((msg.into(), true));
+    fn error(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            error: true,
+            until: Instant::now() + ERROR_TIME,
+        });
     }
 
-    /// Lists the data directory, plus the current wallpaper wherever it is.
+    /// Reads the library again and selects `select`, or keeps the selection.
     fn rescan(&mut self, select: Option<PathBuf>) {
         let keep = select.or_else(|| self.selected_entry().map(|e| e.path.clone()));
-        let mut paths: Vec<PathBuf> = config::data_dir()
-            .ok()
-            .and_then(|dir| std::fs::read_dir(dir).ok())
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("asc")))
-            .collect();
-        if let Some(cur) = &self.current
-            && cur.exists()
-            && !paths.contains(cur)
-        {
-            paths.push(cur.clone());
-        }
-        paths.sort();
-        self.entries = paths.into_iter().map(Entry::load).collect();
+        let shown = self.wallpapers.files().map(PathBuf::from);
+        let extra = self.extra.iter().cloned().chain(shown);
+        self.entries = library::scan(std::mem::take(&mut self.entries), extra);
         self.selected = keep
             .and_then(|k| self.entries.iter().position(|e| e.path == k))
-            .or(if self.entries.is_empty() {
-                None
-            } else {
-                Some(0)
-            });
+            .or((!self.entries.is_empty()).then_some(0));
+    }
+
+    /// Picks up what the CLI or the TUI changed while the window was in the
+    /// background.
+    fn refresh(&mut self) {
+        if self.save_at.is_none()
+            && let Ok(config) = Config::load()
+        {
+            self.wallpapers = config.wallpapers;
+            self.style = config.style;
+            self.pause = config.pause;
+            self.lock_screen = config.lock_screen;
+            if let Some(p) = self.preview.as_mut() {
+                p.renderer.set_style(self.style.resolve());
+            }
+        }
+        self.screens = asciiwall_daemon::screens().unwrap_or_default();
+        if self.target_screen().is_none() {
+            self.target = None; // unplugged
+        }
+        self.rescan(None);
+    }
+
+    fn target_screen(&self) -> Option<&Screen> {
+        let id = self.target.as_ref()?;
+        self.screens.iter().find(|s| s.id == *id)
+    }
+
+    /// How many of the screens show `file`.
+    fn screens_showing(&self, file: &Path) -> usize {
+        let shows = |s: &&Screen| self.wallpapers.on(Some(&s.id)) == Some(file);
+        self.screens.iter().filter(shows).count()
+    }
+
+    /// Whether `file` is already where "Set" would put it.
+    fn is_set(&self, file: &Path) -> bool {
+        match &self.target {
+            Some(id) => self.wallpapers.on(Some(id)) == Some(file),
+            None if self.screens.is_empty() => self.wallpapers.on(None) == Some(file),
+            None => self.screens_showing(file) == self.screens.len(),
+        }
     }
 
     fn selected_entry(&self) -> Option<&Entry> {
         self.selected.and_then(|i| self.entries.get(i))
+    }
+
+    fn select(&mut self, i: usize) {
+        self.selected = Some(i);
+        self.reveal_selected = true;
     }
 
     fn mark_dirty(&mut self) {
@@ -309,41 +331,43 @@ impl App {
             config.save()
         })();
         if let Err(e) = result {
-            self.error(format!("saving the settings: {e:#}"));
+            self.error(format!("Saving the settings failed: {e:#}"));
         }
     }
 
+    /// Shows a file, or nothing, on the target screen or on all of them.
     fn set_wallpaper(&mut self, path: Option<PathBuf>) {
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<Wallpapers> {
             let mut config = Config::load()?;
-            config.wallpaper = match &path {
-                Some(p) => Some(p.canonicalize()?),
-                None => None,
-            };
-            config.save()
+            let file = path.as_ref().map(|p| p.canonicalize()).transpose()?;
+            config.wallpapers.set(self.target.as_deref(), file);
+            config.save()?;
+            Ok(config.wallpapers)
         })();
         match result {
-            Ok(()) => {
-                match &path {
-                    Some(p) => self.info(format!(
-                        "wallpaper set to {}",
-                        p.file_stem().unwrap_or_default().to_string_lossy()
-                    )),
-                    None => self.info("wallpaper removed"),
-                }
-                self.current = path;
+            Ok(wallpapers) => {
+                self.wallpapers = wallpapers;
+                let name = path.as_deref().and_then(Path::file_stem);
+                let name = name.map(|n| n.to_string_lossy());
+                let screen = self.target_screen().map(|s| &s.name);
+                self.info(match (name, screen) {
+                    (Some(n), None) => format!("{n} is now your wallpaper"),
+                    (Some(n), Some(screen)) => format!("{n} is now on {screen}"),
+                    (None, None) => "Wallpaper turned off".into(),
+                    (None, Some(screen)) => format!("Wallpaper turned off on {screen}"),
+                });
             }
-            Err(e) => self.error(format!("could not change the wallpaper: {e:#}")),
+            Err(e) => self.error(format!("Could not change the wallpaper: {e:#}")),
         }
     }
 
     fn start_convert(&mut self, input: PathBuf) {
         if self.job.is_some() {
-            self.error("a conversion is already running");
+            self.error("Another file is still being converted");
             return;
         }
         if !input.is_file() {
-            self.error(format!("{} is not a file", input.display()));
+            self.error(format!("There is no file {}", input.display()));
             return;
         }
         let name = input.file_name().map_or_else(
@@ -371,13 +395,67 @@ impl App {
             let _ = tx.send(result);
         });
         self.job = Some(Job { name, frames, done });
-        self.status = None;
+        self.toast = None;
     }
 
-    /// Background work: finished conversions, pending saves.
+    /// Shows an `.asc` file; converts anything else.
+    fn add(&mut self, path: PathBuf) {
+        if !library::is_asc(&path) {
+            return self.start_convert(path);
+        }
+        match path.canonicalize() {
+            Ok(path) => {
+                self.extra.push(path.clone());
+                self.rescan(Some(path));
+                self.reveal_selected = true;
+            }
+            Err(e) => self.error(format!("Cannot open {}: {e}", path.display())),
+        }
+    }
+
+    /// Opens the system's file dialog.
+    fn pick_file(&mut self, ctx: &egui::Context) {
+        if self.picking.is_some() {
+            return;
+        }
+        // Linux file dialogs match extensions case-sensitively.
+        let extensions: Vec<String> = MEDIA
+            .iter()
+            .flat_map(|e| [e.to_string(), e.to_uppercase()])
+            .collect();
+        // Created here because macOS wants dialogs on the main thread;
+        // waited for elsewhere to keep the window alive.
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_title("Add a wallpaper")
+            .add_filter("Videos and pictures", &extensions)
+            .pick_file();
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let file = pollster::block_on(dialog);
+            let _ = tx.send(file.map(|f| f.path().to_path_buf()));
+            ctx.request_repaint();
+        });
+        self.picking = Some(rx);
+    }
+
+    /// Background work: the file dialog, conversions, pending saves.
     fn poll(&mut self) {
-        if self.save_at.is_some_and(|t| Instant::now() >= t) {
+        let now = Instant::now();
+        if self.save_at.is_some_and(|t| now >= t) {
             self.save_now();
+        }
+        if self.toast.as_ref().is_some_and(|t| now >= t.until) {
+            self.toast = None;
+        }
+        match self.picking.as_ref().map(|rx| rx.try_recv()) {
+            None | Some(Err(mpsc::TryRecvError::Empty)) => {}
+            Some(answer) => {
+                self.picking = None;
+                if let Ok(Some(path)) = answer {
+                    self.add(path);
+                }
+            }
         }
         let Some(job) = &self.job else { return };
         match job.done.try_recv() {
@@ -385,16 +463,17 @@ impl App {
                 let name = job.name.clone();
                 self.job = None;
                 self.rescan(Some(path));
-                self.info(format!("converted {name}"));
+                self.reveal_selected = true;
+                self.info(format!("Added {name}"));
             }
             Ok(Err(e)) => {
                 self.job = None;
-                self.error(format!("conversion failed: {e:#}"));
+                self.error(format!("Conversion failed: {e:#}"));
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.job = None;
-                self.error("the conversion stopped unexpectedly");
+                self.error("The conversion stopped unexpectedly");
             }
         }
     }
@@ -418,6 +497,7 @@ impl App {
                     path,
                     renderer,
                     texture: None,
+                    ambient: Ambient::default(),
                 });
                 self.preview_failed = None;
             }
@@ -430,40 +510,42 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.show(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_now();
+    }
+}
+
+impl App {
+    /// One frame of the whole window.
+    fn show(&mut self, ui: &mut Ui) {
         self.poll();
         let ctx = ui.ctx().clone();
+        self.input(&ctx);
 
-        // Files dropped on the window are converted.
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect()
-        });
-        if let Some(path) = dropped.into_iter().next() {
-            if is_asc(&path) {
-                self.rescan(Some(path));
-            } else {
-                self.start_convert(path);
-            }
-        }
-
-        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        egui::Panel::left("files")
-            .exact_size(FILES_WIDTH)
+        egui::Panel::right("settings")
+            .exact_size(SETTINGS_WIDTH)
             .resizable(false)
-            .show(ui, |ui| self.files_panel(ui));
-        egui::Panel::right("style")
-            .exact_size(STYLE_WIDTH)
-            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(theme::PANEL))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.style_panel(ui));
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(20, 22))
+                            .show(ui, |ui| self.settings(ui));
+                    });
             });
         self.sync_preview();
-        egui::CentralPanel::default().show(ui, |ui| self.preview_panel(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BASE))
+            .show(ui, |ui| self.stage(ui));
+        self.show_toast(&ctx);
+        self.show_drop_target(&ctx);
 
         // Wake up for the next animation frame, a pending save, or a job.
         let now = Instant::now();
@@ -472,7 +554,8 @@ impl eframe::App for App {
         if let Some(due) = self.preview.as_ref().and_then(|p| p.renderer.next_due()) {
             soon(due.saturating_duration_since(now));
         }
-        if let Some(at) = self.save_at {
+        let timers = [self.save_at, self.toast.as_ref().map(|t| t.until)];
+        for at in timers.into_iter().flatten() {
             soon(at.saturating_duration_since(now));
         }
         if self.job.is_some() {
@@ -483,506 +566,50 @@ impl eframe::App for App {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.save_now();
-    }
-}
+    /// Dropped and pasted files, the keyboard, and coming back to the window.
+    fn input(&mut self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.focused {
+            self.refresh();
+        }
+        self.focused = focused;
 
-impl App {
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if let Some(job) = &self.job {
-                let n = job.frames.load(Ordering::Relaxed);
-                ui.spinner();
-                ui.label(format!("Converting {}… {n} frames", job.name));
-            } else if let Some((msg, err)) = &self.status {
-                let color = if *err {
-                    Color32::from_rgb(230, 90, 80)
-                } else {
-                    Color32::from_rgb(110, 200, 120)
-                };
-                ui.label(RichText::new(msg).color(color));
-            } else {
-                ui.weak("Double-click a wallpaper to use it. Changes apply on their own.");
-            }
+        let dropped = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .find(|p| !p.as_os_str().is_empty())
         });
-    }
-
-    fn files_panel(&mut self, ui: &mut egui::Ui) {
-        // The convert box is pinned to the bottom; the list fills the rest.
-        egui::Panel::bottom("convert")
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(egui::Frame::NONE)
-            .show(ui, |ui| self.convert_box(ui));
-
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.heading("Wallpapers");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Refresh").clicked() {
-                    self.rescan(None);
-                }
-            });
-        });
-        ui.separator();
-
-        let mut clicked = None;
-        let mut set = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if self.entries.is_empty() {
-                    ui.add_space(8.0);
-                    ui.weak("No wallpapers yet. Convert a video or image below.");
-                }
-                for i in 0..self.entries.len() {
-                    let r = self.card(ui, i);
-                    if r.clicked() {
-                        clicked = Some(i);
-                    }
-                    if r.double_clicked() {
-                        set = Some(self.entries[i].path.clone());
-                    }
-                }
-            });
-        if let Some(i) = clicked {
-            self.selected = Some(i);
-        }
-        if let Some(p) = set {
-            self.set_wallpaper(Some(p));
-        }
-    }
-
-    /// One list entry: thumbnail, name, size, and a mark on the wallpaper.
-    fn card(&mut self, ui: &mut egui::Ui, i: usize) -> egui::Response {
-        const PAD: f32 = 6.0;
-        let selected = self.selected == Some(i);
-        let active = self.current.as_ref() == Some(&self.entries[i].path);
-        let size = egui::vec2(ui.available_width(), THUMB.y + 2.0 * PAD);
-        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-        let response = response.on_hover_text(self.entries[i].path.display().to_string());
-        let visuals = ui.visuals().clone();
-        let painter = ui.painter().with_clip_rect(rect);
-
-        let fill = if selected {
-            visuals.selection.bg_fill.gamma_multiply(0.45)
-        } else if response.hovered() {
-            visuals.widgets.hovered.weak_bg_fill
-        } else {
-            Color32::TRANSPARENT
-        };
-        painter.rect_filled(rect, 6.0, fill);
-
-        let thumb = egui::Rect::from_min_size(rect.min + egui::vec2(PAD, PAD), THUMB);
-        painter.rect_filled(thumb, 4.0, Color32::BLACK);
-        let entry = &mut self.entries[i];
-        if let Some(t) = entry.texture(ui.ctx()) {
-            let [w, h] = t.resolution();
-            // Cells are twice as tall as wide.
-            let uv = cover_uv(w as f32 / (2.0 * h as f32), THUMB.x / THUMB.y);
-            painter.image(t.id(), thumb, uv, Color32::WHITE);
+        if let Some(path) = dropped {
+            self.add(path);
         }
 
-        let x = thumb.right() + 10.0;
-        let strong = visuals.strong_text_color();
-        let weak = visuals.weak_text_color();
-        let name_color = if entry.header.is_some() {
-            strong
-        } else {
-            Color32::from_rgb(230, 90, 80)
-        };
-        painter.text(
-            egui::pos2(x, thumb.top() + 2.0),
-            egui::Align2::LEFT_TOP,
-            &entry.name,
-            egui::FontId::proportional(14.5),
-            name_color,
-        );
-        // Two short lines: the side panel is narrow.
-        let lines = match &entry.header {
-            Some(h) if h.frame_count == 1 => format!(
-                "still image\n{}×{}  ·  {}",
-                h.cols,
-                h.rows,
-                human_size(entry.bytes)
-            ),
-            Some(h) => format!(
-                "{} frames  ·  {:.0} fps\n{}×{}  ·  {}",
-                h.frame_count,
-                h.fps(),
-                h.cols,
-                h.rows,
-                human_size(entry.bytes)
-            ),
-            None => "cannot be read".into(),
-        };
-        let galley = painter.layout(lines, egui::FontId::proportional(11.5), weak, f32::INFINITY);
-        painter.galley(egui::pos2(x, thumb.top() + 22.0), galley, weak);
-        if active {
-            // Over the thumbnail's corner.
-            let text = painter.layout_no_wrap(
-                "WALLPAPER".into(),
-                egui::FontId::proportional(10.0),
-                Color32::BLACK,
-            );
-            let badge = egui::Rect::from_min_size(
-                egui::pos2(thumb.left() + 4.0, thumb.bottom() - text.size().y - 8.0),
-                text.size() + egui::vec2(8.0, 4.0),
-            );
-            painter.rect_filled(badge, 3.0, Color32::from_rgb(110, 200, 120));
-            painter.galley(badge.min + egui::vec2(4.0, 2.0), text, Color32::BLACK);
-        }
-        response
-    }
-
-    fn convert_box(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        egui::Frame::group(ui.style())
-            .corner_radius(6.0)
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Add a wallpaper").strong());
-                if let Some(job) = &self.job {
-                    let n = job.frames.load(Ordering::Relaxed);
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(format!("Converting {}… {n} frames", job.name));
-                    });
-                    return;
-                }
-                ui.weak("Drop a video or image on the window, or enter its path:");
-                ui.add_space(2.0);
-                // Button first (right to left), then the field takes exactly
-                // what is left.
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let go = ui.button("Convert").clicked();
-                        let edit = egui::TextEdit::singleline(&mut self.convert_path)
-                            .hint_text("~/Videos/clip.mp4");
-                        let height = ui.spacing().interact_size.y;
-                        let r = ui.add_sized([ui.available_width(), height], edit);
-                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if (go || enter) && !self.convert_path.trim().is_empty() {
-                            let path = expand_home(self.convert_path.trim());
-                            self.start_convert(path);
-                        }
-                    });
-                });
-            });
-        ui.add_space(4.0);
-    }
-
-    fn style_panel(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(6.0);
-        ui.heading("Style");
-        ui.separator();
-        let resolved = self.style.resolve();
-        let mut changed = false;
-        // The sliders take what the name, value and reset columns leave.
-        ui.spacing_mut().slider_width = (ui.available_width() - 200.0).max(60.0);
-        egui::Grid::new("style")
-            .num_columns(3)
-            .spacing([8.0, 6.0])
-            .show(ui, |ui| {
-                for (i, f) in FIELDS.iter().enumerate() {
-                    let custom = (f.get)(&mut self.style).is_some();
-                    let label = if custom {
-                        RichText::new(f.name)
-                    } else {
-                        RichText::new(f.name).weak()
-                    };
-                    ui.label(label).on_hover_text(f.help);
-                    let mut v = (f.value)(&resolved);
-                    let slider = egui::Slider::new(&mut v, f.range.clone())
-                        .step_by(f.step)
-                        .custom_formatter(|v, _| {
-                            if i == BOLD_FIELD && v > 1.0 {
-                                "never".into()
-                            } else if v <= 0.0 && i > BOLD_FIELD {
-                                "off".into()
-                            } else if f.unit.is_empty() {
-                                format!("{v:.2}")
-                            } else {
-                                format!("{v:.1}{}", f.unit)
-                            }
-                        });
-                    if ui.add(slider).on_hover_text(f.help).changed() {
-                        let v = if i == BOLD_FIELD && v > 1.0 {
-                            Style::PLAIN.bold_above // "never"
-                        } else {
-                            v
-                        };
-                        *(f.get)(&mut self.style) = Some(v);
-                        changed = true;
-                    }
-                    if ui
-                        .add_enabled(custom, egui::Button::new("reset").small())
-                        .on_hover_text("Back to the default")
-                        .clicked()
-                    {
-                        *(f.get)(&mut self.style) = None;
-                        changed = true;
-                    }
-                    ui.end_row();
-                }
-            });
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!self.style.is_empty(), egui::Button::new("Reset all"))
-                .clicked()
-            {
-                self.style = StyleConfig::default();
-                changed = true;
-            }
-            if ui
-                .button("Plain look")
-                .on_hover_text("Black background, regular letters, no effects")
-                .clicked()
-            {
-                self.style = StyleConfig::from_style(Style::PLAIN);
-                changed = true;
-            }
-            if ui
-                .add_enabled(self.preview.is_some(), egui::Button::new("Replay"))
-                .on_hover_text("Restart the effects in the preview (e.g. the reveal)")
-                .clicked()
-                && let Some(p) = self.preview.as_mut()
-            {
-                p.renderer.restart_effects();
-            }
-        });
-
-        ui.add_space(14.0);
-        ui.heading("Auto-pause");
-        ui.separator();
-        let p = self.pause.resolve();
-        let (mut covered, mut battery) = (p.covered, p.battery);
-        if ui
-            .checkbox(&mut covered, "When windows cover every monitor")
-            .changed()
-        {
-            self.pause.covered = Some(covered);
-            changed = true;
-        }
-        if ui.checkbox(&mut battery, "On battery").changed() {
-            self.pause.battery = Some(battery);
-            changed = true;
-        }
-        ui.weak("Paused wallpapers keep their current frame and use no CPU.");
-
-        if is_gnome() {
-            ui.add_space(14.0);
-            ui.heading("GNOME");
-            ui.separator();
-            let mut lock = self.lock_screen.unwrap_or(true);
-            if ui
-                .checkbox(&mut lock, "Show the wallpaper on the lock screen")
-                .on_hover_text(
-                    "Makes a still of the wallpaper the desktop background picture, \
-                     which the lock screen shows (blurred)",
-                )
-                .changed()
-            {
-                self.lock_screen = Some(lock);
-                changed = true;
-            }
-        }
-
-        if changed {
-            self.mark_dirty();
-        }
-    }
-
-    /// The preview, as large as fits, centered with its title above and
-    /// the wallpaper buttons below.
-    fn preview_panel(&mut self, ui: &mut egui::Ui) {
-        const HEAD: f32 = 44.0;
-        const FOOT: f32 = 52.0;
-        let area = ui.available_rect_before_wrap().shrink(8.0);
-        let room = egui::vec2(area.width(), (area.height() - HEAD - FOOT).max(60.0));
-        let mut size = egui::vec2(room.x, room.x / PREVIEW_ASPECT);
-        if size.y > room.y {
-            size = egui::vec2(room.y * PREVIEW_ASPECT, room.y);
-        }
-        let top = area.top() + ((area.height() - HEAD - size.y - FOOT) / 2.0).max(0.0);
-        let left = area.center().x - size.x / 2.0;
-        let head = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(size.x, HEAD));
-        let rect = egui::Rect::from_min_size(egui::pos2(left, head.bottom()), size);
-        let foot =
-            egui::Rect::from_min_size(egui::pos2(left, rect.bottom()), egui::vec2(size.x, FOOT));
-
-        let selected = self
-            .selected_entry()
-            .map(|e| (e.name.clone(), e.summary(), e.path.clone()));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(head), |ui| {
-            ui.horizontal_centered(|ui| match &selected {
-                Some((name, summary, _)) => {
-                    ui.add(egui::Label::new(RichText::new(name).heading()).truncate());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(summary).weak()).truncate());
-                    });
-                }
-                None => {
-                    ui.heading("Preview");
-                }
-            });
-        });
-
-        let response = ui.allocate_rect(rect, egui::Sense::hover());
-        ui.painter().rect_filled(rect, 6.0, Color32::BLACK);
-        self.draw_preview(ui, rect, &response);
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(foot), |ui| {
-            ui.horizontal_centered(|ui| {
-                let Some((_, _, path)) = selected else { return };
-                let is_current = self.current.as_ref() == Some(&path);
-                if is_current {
-                    ui.label(
-                        RichText::new("Your wallpaper").color(Color32::from_rgb(110, 200, 120)),
-                    );
-                } else {
-                    let button = egui::Button::new(
-                        RichText::new("Set as wallpaper")
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(ui.visuals().selection.bg_fill)
-                    .min_size(egui::vec2(150.0, 30.0));
-                    if ui
-                        .add(button)
-                        .on_hover_text("Or double-click it in the list")
-                        .clicked()
-                    {
-                        self.set_wallpaper(Some(path));
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            self.current.is_some(),
-                            egui::Button::new("Remove wallpaper"),
-                        )
-                        .on_hover_text("Stop showing a wallpaper")
-                        .clicked()
-                    {
-                        self.set_wallpaper(None);
-                    }
-                });
-            });
-        });
-    }
-
-    fn draw_preview(&mut self, ui: &mut egui::Ui, rect: egui::Rect, response: &egui::Response) {
-        let size = rect.size();
-        let Some(preview) = self.preview.as_mut() else {
-            let msg = match &self.preview_failed {
-                Some((_, e)) => format!("Cannot preview: {e}"),
-                None => "Pick a wallpaper on the left, or add one below it.".into(),
-            };
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                msg,
-                egui::FontId::proportional(15.0),
-                Color32::GRAY,
-            );
+        // Typing a number or operating a control takes the keyboard.
+        if ctx.memory(|m| m.focused()).is_some() {
             return;
-        };
-
-        let ppp = ui.ctx().pixels_per_point();
-        let scale = (ppp * size.x).min(PREVIEW_MAX_WIDTH) / size.x;
-        let (w, h) = (
-            (size.x * scale).round().max(1.0) as u32,
-            (size.y * scale).round().max(1.0) as u32,
-        );
-        let mouse = response
-            .hover_pos()
-            .map(|p| ((p.x - rect.min.x) * scale, (p.y - rect.min.y) * scale));
-        if preview.renderer.style().mouse > 0.0 && response.hovered() {
-            ui.ctx().request_repaint(); // follow the pointer
         }
-        match preview.renderer.render(w, h, mouse) {
-            Ok(rgba) => {
-                let image =
-                    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba);
-                match &mut preview.texture {
-                    Some(t) => t.set(image, egui::TextureOptions::NEAREST),
-                    None => {
-                        preview.texture = Some(ui.ctx().load_texture(
-                            "preview",
-                            image,
-                            egui::TextureOptions::NEAREST,
-                        ))
-                    }
-                }
-            }
-            Err(e) => {
-                let path = preview.path.clone();
-                self.preview = None;
-                self.preview_failed = Some((path, format!("{e:#}")));
-                return;
+        let pasted = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Paste(text) => Some(expand_home(text.trim())),
+                _ => None,
+            })
+        });
+        if let Some(path) = pasted {
+            self.add(path);
+        }
+        // With a modifier they are somebody else's shortcuts.
+        let pressed = |k| ctx.input(|i| i.modifiers.is_none() && i.key_pressed(k));
+        if let Some(i) = self.selected {
+            if pressed(Key::ArrowRight) && i + 1 < self.entries.len() {
+                self.select(i + 1);
+            } else if pressed(Key::ArrowLeft) && i > 0 {
+                self.select(i - 1);
+            } else if pressed(Key::Enter) {
+                self.set_wallpaper(Some(self.entries[i].path.clone()));
             }
         }
-        if let Some(t) = &preview.texture {
-            ui.painter().image(
-                t.id(),
-                rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        }
     }
-}
-
-/// One pixel per cell of a frame a little way in, darkened by how much of
-/// the cell its glyph covers, roughly as the wallpaper looks.
-fn thumbnail(path: &Path) -> Result<egui::ColorImage> {
-    let mut reader = Reader::open(path)?;
-    let header = reader.header().clone();
-    let target = (header.frame_count / 4).min(THUMB_FRAME);
-    while reader.position() <= target {
-        if reader.next_frame()?.is_none() {
-            break;
-        }
-    }
-    let top = header.glyphs().len().saturating_sub(1).max(1) as f32;
-    let pixels = reader
-        .frame()
-        .as_chunks::<{ asciiwall_core::CELL_BYTES }>()
-        .0
-        .iter()
-        .map(|c| {
-            let k = 0.3 + 0.7 * (c[0] as f32 / top).min(1.0);
-            let f = |v: u8| (v as f32 * k) as u8;
-            Color32::from_rgb(f(c[1]), f(c[2]), f(c[3]))
-        })
-        .collect();
-    Ok(egui::ColorImage::new(
-        [header.cols as usize, header.rows as usize],
-        pixels,
-    ))
-}
-
-/// Texture coordinates that crop an image of aspect `src` to fill `dst`.
-fn cover_uv(src: f32, dst: f32) -> egui::Rect {
-    let (w, h) = if src > dst {
-        (dst / src, 1.0)
-    } else {
-        (1.0, src / dst)
-    };
-    egui::Rect::from_center_size(egui::pos2(0.5, 0.5), egui::vec2(w, h))
-}
-
-fn is_asc(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("asc"))
-}
-
-fn is_gnome() -> bool {
-    std::env::var("XDG_CURRENT_DESKTOP")
-        .is_ok_and(|d| d.split(':').any(|p| p.eq_ignore_ascii_case("gnome")))
 }
 
 fn expand_home(text: &str) -> PathBuf {
@@ -990,21 +617,6 @@ fn expand_home(text: &str) -> PathBuf {
         Some(rest) => std::env::var_os("HOME")
             .map_or_else(|| PathBuf::from(text), |h| PathBuf::from(h).join(rest)),
         None => PathBuf::from(text),
-    }
-}
-
-fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
-    let mut v = bytes as f64;
-    let mut unit = 0;
-    while v >= 1024.0 && unit < UNITS.len() - 1 {
-        v /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{v:.1} {}", UNITS[unit])
     }
 }
 
@@ -1035,5 +647,256 @@ mod tests {
             assert_eq!(expand_home("~/a.mp4"), home.join("a.mp4"));
         }
         assert_eq!(expand_home("/x/y.mp4"), PathBuf::from("/x/y.mp4"));
+    }
+
+    /// The whole window without a window: finds things by the names they have
+    /// for assistive technology, and clicks them.
+    struct Robot {
+        ctx: egui::Context,
+        app: App,
+        time: f64,
+        nodes: Vec<(String, egui::Rect)>,
+    }
+
+    impl Robot {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            ctx.enable_accesskit();
+            let mut robot = Robot {
+                ctx,
+                app: App::new(),
+                time: 0.0,
+                nodes: Vec::new(),
+            };
+            robot.settle();
+            robot
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            // Slow enough that two clicks in a row are not a double click.
+            self.time += 0.2;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1240.0, 800.0),
+                )),
+                time: Some(self.time),
+                events,
+                focused: true,
+                ..Default::default()
+            };
+            let mut out = self.ctx.run_ui(input, |ui| self.app.show(ui));
+            out.textures_delta.clear();
+            // Debug builds paint a complaint when two widgets share an id.
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    assert!(!t.galley.text().contains('🔥'), "{}", t.galley.text());
+                }
+            }
+            let tree = out.platform_output.accesskit_update.expect("enabled");
+            self.nodes = tree
+                .nodes
+                .iter()
+                // A slider and the text next to it have the same name.
+                .filter(|(_, n)| n.role() != egui::Role::Label)
+                .filter_map(|(_, n)| {
+                    let b = n.bounds()?;
+                    let rect = egui::Rect::from_min_max(
+                        egui::pos2(b.x0 as f32, b.y0 as f32),
+                        egui::pos2(b.x1 as f32, b.y1 as f32),
+                    );
+                    Some((n.label().or(n.value())?.to_string(), rect))
+                })
+                .collect();
+        }
+
+        fn settle(&mut self) {
+            for _ in 0..4 {
+                self.frame(vec![]);
+            }
+        }
+
+        fn shows(&self, name: &str) -> bool {
+            self.nodes.iter().any(|(n, _)| n == name)
+        }
+
+        fn click(&mut self, name: &str, times: usize) {
+            let found = self.nodes.iter().find(|(n, _)| n == name);
+            let Some(at) = found.map(|(_, r)| r.center()) else {
+                panic!("no {name:?} among {:?}", self.nodes);
+            };
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![egui::Event::PointerMoved(at)]);
+            for _ in 0..times {
+                self.time -= 0.15;
+                self.frame(vec![button(true)]);
+                self.time -= 0.15;
+                self.frame(vec![button(false)]);
+            }
+            self.time += 1.0;
+            self.settle();
+        }
+
+        fn key(&mut self, key: Key) {
+            let event = |pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![event(true)]);
+            self.frame(vec![event(false)]);
+            self.settle();
+        }
+
+        fn selected(&self) -> &str {
+            &self.app.selected_entry().unwrap().name
+        }
+    }
+
+    fn write_wallpaper(path: &std::path::Path) {
+        let header = asciiwall_core::Header {
+            cols: 4,
+            rows: 2,
+            fps_num: 10,
+            fps_den: 1,
+            frame_count: 0,
+            charset: asciiwall_core::DEFAULT_CHARSET.into(),
+        };
+        let mut w = asciiwall_core::Writer::create(path, header, 3).unwrap();
+        w.push(&[9, 200, 100, 50].repeat(8)).unwrap();
+        w.finish().unwrap();
+    }
+
+    /// The one test that uses the config file, because it is found through
+    /// the environment, which all tests share.
+    #[test]
+    fn wallpapers_are_browsed_set_and_styled() {
+        let root = std::env::temp_dir().join(format!("asciiwall-gui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data/asciiwall")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let file = |name: &str| root.join("data/asciiwall").join(name).with_extension("asc");
+        // SAFETY: the other tests only read the environment through std,
+        // which locks it.
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+            std::env::set_var("XDG_DATA_HOME", root.join("data"));
+        }
+        let wallpaper = || Config::load().unwrap().wallpapers.default;
+
+        // Nothing there yet.
+        let mut robot = Robot::new();
+        assert!(robot.shows("Choose a file…"));
+        for name in ["one", "two", "three"] {
+            write_wallpaper(&file(name));
+        }
+        robot.app.refresh();
+        robot.settle();
+        assert_eq!(robot.selected(), "one");
+        assert!(!robot.shows("Choose a file…"));
+
+        // By mouse...
+        robot.click("two", 1);
+        assert_eq!((robot.selected(), wallpaper()), ("two", None));
+        robot.click("Set as wallpaper", 1);
+        assert_eq!(wallpaper(), Some(file("two")));
+        robot.click("three", 2);
+        assert_eq!(wallpaper(), Some(file("three")));
+        robot.click("Turn off", 1);
+        assert_eq!(wallpaper(), None);
+        // ...and by keyboard: sorted by name, "three" is before "two".
+        robot.key(Key::ArrowRight);
+        robot.key(Key::ArrowRight);
+        robot.key(Key::Enter);
+        assert_eq!(wallpaper(), Some(file("two")));
+
+        // Style and pause, saved shortly after the change.
+        robot.click("Plain", 1);
+        robot.click("On battery", 1);
+        robot.click("Ripple", 1); // the middle of its slider
+        robot.app.save_now();
+        let config = Config::load().unwrap();
+        assert_eq!(config.style.background, Some(0.0));
+        assert_eq!(config.style.ripple, Some(0.5));
+        assert_eq!(config.pause.battery, Some(false));
+        robot.click("Reset all", 1);
+        robot.app.save_now();
+        assert!(Config::load().unwrap().style.is_empty());
+
+        // Changes made elsewhere show up; missing files are reported.
+        std::fs::remove_file(file("one")).unwrap();
+        robot.app.refresh();
+        assert_eq!(robot.app.entries.len(), 2);
+        assert_eq!(robot.selected(), "two");
+        robot.app.add(root.join("missing.mp4"));
+        assert!(robot.app.toast.as_ref().is_some_and(|t| t.error));
+        robot.settle();
+        robot.click("Dismiss", 1);
+        assert!(robot.app.toast.is_none());
+        // A file from elsewhere is shown without copying it.
+        let outside = root.join("outside.asc");
+        write_wallpaper(&outside);
+        robot.app.add(outside);
+        robot.settle();
+        assert_eq!(robot.selected(), "outside");
+
+        // A conversion takes the place of "Add" until its file is there.
+        let (tx, done) = mpsc::channel();
+        robot.app.job = Some(Job {
+            name: "clip.mp4".into(),
+            frames: Arc::new(AtomicU32::new(12)),
+            done,
+        });
+        robot.settle();
+        assert!(!robot.shows("Add a wallpaper"));
+        write_wallpaper(&file("clip"));
+        tx.send(Ok(file("clip"))).unwrap();
+        robot.settle();
+        assert!(robot.shows("Add a wallpaper"));
+        assert_eq!(robot.selected(), "clip");
+
+        // Two screens: a portrait one gets a wallpaper of its own.
+        assert!(!robot.shows("Tall"), "one screen needs no choice");
+        let screen = |name: &str, x, width, height| Screen {
+            id: format!("id of {name}"),
+            name: name.into(),
+            x,
+            y: 0,
+            width,
+            height,
+        };
+        robot.app.screens = vec![
+            screen("Wide", 0, 2560, 1440),
+            screen("Tall", 2560, 1440, 2560),
+        ];
+        robot.settle();
+        robot.click("Set on all screens", 1);
+        robot.click("Tall", 1);
+        robot.click("two", 1);
+        robot.click("Set on this screen", 1);
+        let shown = |screen| {
+            let w = Config::load().unwrap().wallpapers;
+            w.on(Some(&format!("id of {screen}"))).map(PathBuf::from)
+        };
+        assert_eq!(shown("Wide"), Some(file("clip")));
+        assert_eq!(shown("Tall"), Some(file("two")));
+        assert_eq!(robot.app.screens_showing(&file("two")), 1);
+        robot.click("Turn off", 1);
+        assert_eq!((shown("Tall"), shown("Wide")), (None, Some(file("clip"))));
+        // A second click is for all screens again.
+        robot.click("Tall", 1);
+        assert_eq!(robot.app.target, None);
+        robot.click("Set on all screens", 1);
+        assert_eq!(shown("Tall"), Some(file("two")));
+        assert_eq!(shown("Wide"), Some(file("two")));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

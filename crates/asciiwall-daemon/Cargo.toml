@@ -29,3 +29,12 @@ wayland-client = "0.31.15"
 # client_system: wgpu needs the libwayland wl_display pointer.
 wayland-backend = { version = "0.3.17", features = ["client_system"] }
 raw-window-handle = "0.6.2"
+
+# Desktop-level windows and auto-pause. Same versions wgpu already pulls in.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSEvent", "NSGraphics", "NSResponder", "NSScreen", "NSView", "NSWindow"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFCGTypes", "CFDictionary", "CFNumber", "CFString", "CFUUID"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSDictionary", "NSString", "NSValue"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGGeometry", "CGWindow", "CGWindowLevel"] }

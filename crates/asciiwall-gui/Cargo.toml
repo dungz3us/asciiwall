@@ -19,3 +19,6 @@ anyhow.workspace = true
 # OpenGL for the UI itself: egui-wgpu is on another wgpu major than the
 # renderer, and linking two wgpus would double the binary.
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard"] }
+# The system's file dialog. On Linux it talks to the desktop portal.
+rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
+pollster = "1.0.3"

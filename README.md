@@ -4,12 +4,14 @@ Ultra-light animated ASCII wallpapers. Feed it an image or a video; it turns
 every frame into colored characters once, then plays them back for almost no
 CPU.
 
-> Status: early. Works as a wallpaper on GNOME (Wayland) and on compositors
-> with wlr layer-shell (Sway, Hyprland, KDE Plasma, river, labwc, ...).
+> Status: early. Works as a wallpaper on GNOME (Wayland), on compositors
+> with wlr layer-shell (Sway, Hyprland, KDE Plasma, river, labwc, ...) and
+> on macOS.
 
 ## Install
 
-On x86_64 Linux (any distro with glibc 2.35 or newer), no root needed:
+On x86_64 Linux (any distro with glibc 2.35 or newer) and on Apple silicon
+Macs (macOS 11 or newer), no root needed:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dungz3us/asciiwall/stable/install.sh | sh
@@ -19,9 +21,11 @@ This downloads the latest release, checks its SHA-256 and runs
 `asciiwall install`, which copies `asciiwall`, `asciiwall-tui` and
 `asciiwall-gui` to `~/.local/bin`, adds the app to the menu, and sets the
 wallpaper up for your desktop: the GNOME extension on GNOME (log out and in
-once after the first install), a login entry on KDE Plasma, and the line to
-add to your config on Sway, Hyprland and other layer-shell compositors.
-Converting videos needs `ffmpeg` (`sudo apt install ffmpeg`).
+once after the first install), a login entry on KDE Plasma, a launchd agent
+on macOS, and the line to add to your config on Sway, Hyprland and other
+layer-shell compositors. On macOS the app goes to `~/Applications`.
+Converting videos needs `ffmpeg` (`sudo apt install ffmpeg`,
+`brew install ffmpeg`).
 
 ```sh
 asciiwall update            # install a newer release (--check only looks, --beta for beta builds)
@@ -66,17 +70,48 @@ asciiwall set clip.mp4         # the daemon picks it up within 2 seconds
 It restarts itself whenever the config file changes, and waits if no
 wallpaper is set yet.
 
+### As a wallpaper (macOS)
+
+```sh
+asciiwall install              # starts the wallpaper now and at every login
+asciiwall set clip.mp4         # the daemon picks it up within a second or two
+```
+
+`asciiwall install` registers a launchd agent that runs `asciiwall daemon`,
+which puts one window per screen at the desktop level: above the system
+wallpaper, below the desktop icons, on every Space. It restarts itself when
+the config file or the screen layout changes, and logs to
+`~/Library/Logs/asciiwall.log`. Your system wallpaper is left alone, so the
+lock screen keeps showing that. Quit other live-wallpaper apps: they draw at
+the same level and may cover asciiwall. `asciiwall uninstall` removes the
+agent and the app.
+
+### A different wallpaper per screen
+
+```sh
+asciiwall screens                        # number, name, size and wallpaper of each screen
+asciiwall set portrait.mp4 --screen 2    # only there; a name works too (-s DP-1)
+asciiwall unset --screen 2               # nothing on that screen
+asciiwall set clip.mp4                   # the same on all screens again
+```
+
+A screen keeps its wallpaper when it is unplugged and comes back. Screens
+that show the same file share one decoder.
+
 ### Desktop app and terminal UI
 
-`asciiwall-gui` is a desktop app: pick a wallpaper (double-click sets it),
-tune the style and auto-pause with sliders and checkboxes (saved as you
-go), and drop a video or image on the window to convert it. Its preview is
-drawn by the wallpaper renderer itself, so it shows the effects too; hover
-it to try the mouse glow.
+`asciiwall-gui` is a desktop app: pick a wallpaper from the library strip
+(double-click or Enter sets it, the arrow keys browse), and tune the style and
+auto-pause on the right (saved as you go). To add a video or picture, click
+"Add", drop it on the window, or copy its path and paste it there. The
+preview is drawn by the wallpaper renderer itself, so it shows the effects
+too; hover it to try the mouse glow. With more than one screen, a small map
+of them sits next to the button: click a screen to set a wallpaper only there
+(the preview takes its shape), click it again for all of them.
 
 `asciiwall-tui` does the same in a terminal: browse your wallpapers with a
 live preview, set one with Enter, tune the style with the arrow keys, and
-press `c` to convert a new video or image.
+press `c` to convert a new video or image. It always sets all screens.
 
 ### Style
 
@@ -104,7 +139,8 @@ asciiwall style --mouse 10         # letters glow and scramble around the pointe
 Flicker, ripple and glitch redraw continuously, even on a still image (about
 30 fps), so they cost more than a plain still. The mouse effect only sees the
 pointer where the wallpaper is not covered: on GNOME with desktop icons
-enabled, the icons window sits on top and takes the pointer.
+enabled, the icons window sits on top and takes the pointer. On macOS the
+glow follows the pointer everywhere, also behind windows.
 
 The same flags work on `preview` and `snapshot` for a one-off try;
 `snapshot --at 2 --pointer 600,300` renders the effects as they look 2 s in
@@ -126,7 +162,9 @@ On GNOME, the extension counts a monitor as covered when one window fills
 its whole work area (maximized, fullscreen, or just that big). On Sway and
 other layer-shell compositors the daemon notices by itself: the compositor
 stops asking a hidden wallpaper for frames (behind opaque windows, or with
-the screen off), and after a second without any, it pauses. Anything else
+the screen off), and after a second without any, it pauses. On macOS a
+screen counts as covered when one window fills it (menu bar and Dock aside)
+or when windows hide the wallpaper completely. Anything else
 can pause the daemon by sending it `SIGUSR1` and resume it with `SIGUSR2`.
 
 Fractional display scales (125%, 150%, ...) are drawn at the exact pixel
@@ -146,6 +184,11 @@ asciiwall info clip.asc
 `convert` needs `ffmpeg` and `ffprobe` on your `PATH`. Useful options:
 `--cols/--rows`, `--fps`, `--charset " .:-=+*#%@"`, `--invert`,
 `--color-bits` (fewer bits, smaller file).
+
+Dark videos, and those in one strong color, are brightened while converting,
+judged from a few frames across the whole clip; ones that are bright enough
+stay as they are. `--no-auto-brightness` keeps the original colors. Files
+converted by older versions have to be converted again to benefit.
 
 ## How it works
 
@@ -168,7 +211,7 @@ asciiwall info clip.asc
 | `asciiwall-convert` | image/video → `.asc` via the ffmpeg CLI |
 | `asciiwall-term` | terminal player |
 | `asciiwall-config` | config file, data paths and render style |
-| `asciiwall-daemon` | GPU wallpaper renderer (wgpu; winit windows or wlr layer-shell) |
+| `asciiwall-daemon` | GPU wallpaper renderer (wgpu; winit windows, wlr layer-shell or macOS desktop windows) |
 | `asciiwall` | the command-line tool |
 | `asciiwall-tui` | terminal UI (separate binary) |
 | `asciiwall-gui` | desktop app (separate binary, egui) |
@@ -180,12 +223,12 @@ asciiwall info clip.asc
 2. ~~Wallpaper on Linux: GNOME (via a small Shell extension), wlroots/KDE (layer-shell)~~
 3. ~~GPU renderer + effects (flicker, ripple, typing reveal, glitch, mouse interaction)~~
 4. ~~Auto-pause (covered by windows, battery)~~, audio
-5. Windows, then macOS
+5. ~~macOS~~, then Windows
 6. ~~Optional front-ends, shipped as separate builds: TUI, GUI~~
 
 ## Development
 
-Everything builds inside Docker; you do not need Rust installed.
+On Linux everything builds inside Docker; you do not need Rust installed.
 
 ```sh
 ./dev cargo build --release     # builds the image on first run
@@ -196,10 +239,16 @@ Everything builds inside Docker; you do not need Rust installed.
 The image uses the same Ubuntu release as the main dev machine, so
 `target/release/asciiwall` runs directly on the host.
 
+On macOS, install Rust with [rustup](https://rustup.rs) and use `cargo`
+directly (`cargo build --release`, `cargo test`): the container cannot build
+macOS programs. `./dev` still works there for checking the Linux side; it
+builds into `target/linux`.
+
 ### CI and releases
 
 GitHub Actions run `cargo fmt --check`, clippy (warnings are errors) and the
-tests on every push and pull request, in the same Docker image as `./dev`.
+tests on every push and pull request, in the same Docker image as `./dev`,
+and clippy and the tests natively on macOS.
 Builds come from two branches:
 
 | Branch   | On push                                                                 |
@@ -210,14 +259,18 @@ Builds come from two branches:
 
 Typical flow: merge `master` into `beta` to try a build, then `beta` into
 `stable` after bumping `[workspace.package] version`. Release binaries
-(`asciiwall`, `asciiwall-tui`, `asciiwall-gui`, x86_64 Linux) are built in Ubuntu 22.04 and
-run on any distro with glibc 2.35 or newer.
+(`asciiwall`, `asciiwall-tui`, `asciiwall-gui`) for x86_64 Linux are built in
+Ubuntu 22.04 and run on any distro with glibc 2.35 or newer; those for Apple
+silicon Macs run on macOS 11 or newer. They are not notarized: if you
+download the macOS tarball with a browser, run
+`xattr -dr com.apple.quarantine` on the unpacked folder first (`install.sh`
+does not need this).
 
 ## License
 
-The bundled DejaVu Sans Mono fonts (regular and bold) have their own
-permissive license, see
-`crates/asciiwall-daemon/assets/LICENSE-DejaVu.txt`.
+The bundled fonts have their own permissive licenses: DejaVu Sans Mono
+(wallpapers), see `crates/asciiwall-daemon/assets/LICENSE-DejaVu.txt`, and
+Inter (the desktop app), see `crates/asciiwall-gui/assets/LICENSE-Inter.txt`.
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
 [MIT](LICENSE-MIT), at your option. Contributions are dual-licensed the same

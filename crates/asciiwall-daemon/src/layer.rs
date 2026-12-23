@@ -11,10 +11,9 @@
 //! waited [`COVERED_AFTER`], the wallpaper counts as covered (auto-pause).
 
 use std::ffi::c_void;
-use std::os::unix::process::CommandExt as _;
-use std::path::Path;
+use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use raw_window_handle::{
@@ -49,8 +48,9 @@ use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 
-use crate::player::Player;
-use crate::{Gpu, Live, Options, View};
+use crate::restart::{Watch, restart};
+use crate::scene::Scenes;
+use crate::{Gpu, Live, Options, Screen, View, Wallpapers};
 
 const LAYER_SHELL: &str = "zwlr_layer_shell_v1";
 /// How often the config file is checked for changes.
@@ -93,8 +93,67 @@ impl
     }
 }
 
+pub fn screens() -> Result<Vec<Screen>> {
+    let conn = Connection::connect_to_env().context("cannot connect to the Wayland compositor")?;
+    let (globals, mut queue) = registry_queue_init(&conn).context("reading Wayland globals")?;
+    let mut lister = Lister {
+        registry: RegistryState::new(&globals),
+        outputs: OutputState::new(&globals, &queue.handle()),
+    };
+    // One round trip binds the outputs, the next brings what they are.
+    for _ in 0..2 {
+        queue
+            .roundtrip(&mut lister)
+            .context("listing the screens")?;
+    }
+    let outputs = &lister.outputs;
+    let mut screens: Vec<Screen> = outputs
+        .outputs()
+        .filter_map(|o| {
+            let info = outputs.info(&o)?;
+            let (width, height) = info.logical_size?;
+            let (x, y) = info.logical_position.unwrap_or(info.location);
+            let id = info.name?;
+            Some(Screen {
+                name: id.clone(),
+                id,
+                x,
+                y,
+                width: width.max(1) as u32,
+                height: height.max(1) as u32,
+            })
+        })
+        .collect();
+    screens.sort_by_key(|s| (s.x, s.y));
+    Ok(screens)
+}
+
+/// Outputs-only state for [`screens`].
+struct Lister {
+    registry: RegistryState,
+    outputs: OutputState,
+}
+
+impl OutputHandler for Lister {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.outputs
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl ProvidesRegistryState for Lister {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry
+    }
+    registry_handlers![OutputState];
+}
+
+delegate_output!(Lister);
+delegate_registry!(Lister);
+
 pub fn run(opts: Options) -> Result<()> {
-    let player = Player::open(&opts.file, opts.fps, opts.style)?;
     let conn = Connection::connect_to_env().context("cannot connect to the Wayland compositor")?;
     let (globals, queue) = registry_queue_init(&conn).context("reading Wayland globals")?;
     let qh = queue.handle();
@@ -115,7 +174,7 @@ pub fn run(opts: Options) -> Result<()> {
         .handle()
         .insert_source(pause_rx, |event, _, state: &mut State| {
             if let ChannelEvent::Msg(paused) = event {
-                state.player.set_paused(paused, Instant::now());
+                state.scenes.set_paused(paused, Instant::now());
                 if !paused {
                     state.surfs.iter_mut().for_each(|s| s.dirty = true);
                 }
@@ -127,7 +186,8 @@ pub fn run(opts: Options) -> Result<()> {
         surfs: Vec::new(),
         gpu: None,
         instance: None,
-        player,
+        scenes: Scenes::new(opts.fps, opts.style),
+        wallpapers: opts.wallpapers,
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
         seats: SeatState::new(&globals, &qh),
@@ -142,11 +202,11 @@ pub fn run(opts: Options) -> Result<()> {
         error: None,
     };
 
-    let watch = opts.watch.as_deref().map(|p| (p, modified(p)));
+    let watch = opts.watch.as_deref().map(Watch::new);
     loop {
         let now = Instant::now();
         let mut timeout = state
-            .player
+            .scenes
             .next_due(now)
             .map(|d| d.saturating_duration_since(now));
         if watch.is_some() {
@@ -166,14 +226,13 @@ pub fn run(opts: Options) -> Result<()> {
             return Err(e);
         }
 
-        let now = Instant::now();
-        if state.player.next_due(now).is_some_and(|due| now >= due) {
-            if let Some(frame) = state.player.advance(now)?
-                && let Some(gpu) = &state.gpu
-            {
-                gpu.upload(frame);
-            }
-            state.surfs.iter_mut().for_each(|s| s.dirty = true);
+        if let Some(gpu) = &state.gpu {
+            let surfs = &mut state.surfs;
+            state.scenes.advance(gpu, Instant::now(), |file| {
+                for s in surfs.iter_mut().filter(|s| s.file == file) {
+                    s.dirty = true;
+                }
+            })?;
         }
         state.draw_dirty();
         if state.covered_at().is_some_and(|at| Instant::now() >= at) {
@@ -181,26 +240,10 @@ pub fn run(opts: Options) -> Result<()> {
             state.pause.set_covered(true);
         }
 
-        if let Some((path, stamp)) = &watch
-            && modified(path) != *stamp
-        {
+        if watch.as_ref().is_some_and(Watch::changed) {
             return Err(restart());
         }
     }
-}
-
-fn modified(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
-/// Replaces this process with a fresh copy of itself; returns only on failure.
-fn restart() -> anyhow::Error {
-    let mut args = std::env::args_os();
-    // argv[0], not current_exe(): after a rebuild /proc/self/exe names the
-    // deleted old binary.
-    let program = args.next().unwrap_or_else(|| "asciiwall".into());
-    let err = std::process::Command::new(program).args(args).exec();
-    anyhow::Error::new(err).context("restarting after a config change")
 }
 
 /// The compositor connection, as wgpu wants it for GL surfaces.
@@ -226,6 +269,8 @@ struct Surf {
     target: Option<Target>,
     layer: LayerSurface,
     output: wl_output::WlOutput,
+    /// The wallpaper file it shows.
+    file: PathBuf,
     /// Logical size from the last configure.
     size: (u32, u32),
     /// Scale in 120ths (the fractional-scale protocol's unit): 150 = 1.25.
@@ -284,7 +329,8 @@ struct State {
     surfs: Vec<Surf>,
     gpu: Option<Gpu>,
     instance: Option<wgpu::Instance>,
-    player: Player,
+    scenes: Scenes,
+    wallpapers: Wallpapers,
     registry: RegistryState,
     outputs: OutputState,
     seats: SeatState,
@@ -339,9 +385,8 @@ impl State {
 
         if self.gpu.is_none() {
             let display = self.display()?;
-            let header = self.player.header().clone();
             let (instance, gpu, mut surfaces) =
-                crate::create_gpu(&header, self.player.style(), |backends| {
+                crate::create_gpu(self.scenes.style(), |backends| {
                     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                         backends,
                         display: Some(Box::new(WlDisplay(display))),
@@ -350,20 +395,28 @@ impl State {
                     let surface = self.wgpu_surface(&instance, &wl)?;
                     Ok((instance, vec![surface]))
                 })?;
-            gpu.upload(self.player.begin()?);
             let surface = surfaces.pop().expect("one surface");
             self.instance = Some(instance);
             self.gpu = Some(gpu);
-            self.surfs[i].target = Some(self.target(surface, width, height)?);
-        } else if let (Some(gpu), Some(t)) = (self.gpu.as_ref(), self.surfs[i].target.as_mut()) {
+            self.surfs[i].target = Some(self.target(i, surface, width, height)?);
+        } else if let (
+            Some(gpu),
+            Surf {
+                target: Some(t),
+                file,
+                ..
+            },
+        ) = (self.gpu.as_ref(), &mut self.surfs[i])
+        {
             t.config.width = width.max(1);
             t.config.height = height.max(1);
             t.surface.configure(&gpu.device, &t.config);
-            t.view = View::new(gpu, t.config.width, t.config.height);
+            let scene = self.scenes.open(gpu, file)?;
+            t.view = View::new(gpu, &scene.grid, t.config.width, t.config.height);
         } else {
             let instance = self.instance.as_ref().expect("created with the GPU");
             let surface = self.wgpu_surface(instance, &wl)?;
-            self.surfs[i].target = Some(self.target(surface, width, height)?);
+            self.surfs[i].target = Some(self.target(i, surface, width, height)?);
         }
         self.surfs[i].dirty = true;
         let s = &self.surfs[i];
@@ -381,10 +434,17 @@ impl State {
         Ok(())
     }
 
-    fn target(&self, surface: wgpu::Surface<'static>, width: u32, height: u32) -> Result<Target> {
+    fn target(
+        &mut self,
+        i: usize,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<Target> {
         let gpu = self.gpu.as_ref().expect("GPU exists");
         let config = crate::configure_surface(gpu, &surface, width, height)?;
-        let view = View::new(gpu, config.width, config.height);
+        let scene = self.scenes.open(gpu, &self.surfs[i].file)?;
+        let view = View::new(gpu, &scene.grid, config.width, config.height);
         Ok(Target {
             surface,
             config,
@@ -395,15 +455,16 @@ impl State {
     fn draw_dirty(&mut self) {
         let Some(gpu) = self.gpu.as_mut() else { return };
         let now = Instant::now();
-        let time = self.player.time(now);
         for s in self
             .surfs
             .iter_mut()
             .filter(|s| s.dirty && s.waiting.is_none())
         {
-            let Some(t) = &s.target else { continue };
+            let (Some(t), Some(scene)) = (&s.target, self.scenes.get(&s.file)) else {
+                continue;
+            };
             let live = Live {
-                time,
+                time: scene.player.time(now),
                 mouse: s.mouse,
             };
             let wl = s.layer.wl_surface();
@@ -429,6 +490,16 @@ impl State {
             latest = latest.max(Some(since));
         }
         latest.map(|t| t + COVERED_AFTER)
+    }
+
+    /// Drops the surfaces that `keep` rejects, and the files only they showed.
+    /// With no screen left (all of them asleep) the files wait for one.
+    fn retain(&mut self, keep: impl Fn(&Surf) -> bool) {
+        self.surfs.retain(keep);
+        if !self.surfs.is_empty() {
+            let surfs = &self.surfs;
+            self.scenes.retain(|f| surfs.iter().any(|s| s.file == f));
+        }
     }
 
     fn index_of(&self, wl: &wl_surface::WlSurface) -> Option<usize> {
@@ -512,10 +583,12 @@ impl OutputHandler for State {
     }
 
     fn new_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
-        let scale = self
-            .outputs
-            .info(&output)
-            .map_or(1, |info| info.scale_factor);
+        let info = self.outputs.info(&output);
+        let scale = info.as_ref().map_or(1, |info| info.scale_factor);
+        let name = info.and_then(|info| info.name);
+        let Some(file) = self.wallpapers.on(name.as_deref()).map(PathBuf::from) else {
+            return; // this screen has no wallpaper
+        };
         let surface = self.compositor.create_surface(qh);
         let (viewport, fractional) = match &self.fractional {
             Some((manager, viewporter)) => (
@@ -541,6 +614,7 @@ impl OutputHandler for State {
             target: None,
             layer,
             output,
+            file,
             size: (0, 0),
             scale120: scale.max(1) as u32 * 120,
             viewport,
@@ -561,13 +635,13 @@ impl OutputHandler for State {
         _: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        self.surfs.retain(|s| s.output != output);
+        self.retain(|s| s.output != output);
     }
 }
 
 impl LayerShellHandler for State {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
-        self.surfs.retain(|s| &s.layer != layer);
+        self.retain(|s| &s.layer != layer);
     }
 
     fn configure(
@@ -618,7 +692,7 @@ impl SeatHandler for State {
         // The pointer is only needed for the mouse effect.
         if capability == Capability::Pointer
             && self.pointer.is_none()
-            && self.player.style().mouse > 0.0
+            && self.scenes.style().mouse > 0.0
         {
             self.pointer = self.seats.get_pointer(qh, &seat).ok();
         }
@@ -649,7 +723,7 @@ impl PointerHandler for State {
         _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        let idle = self.player.next_due(Instant::now()).is_none();
+        let now = Instant::now();
         for event in events {
             let Some(i) = self.index_of(&event.surface) else {
                 continue;
@@ -665,7 +739,7 @@ impl PointerHandler for State {
                 _ => continue,
             };
             // Animated wallpapers pick the new position up on their next frame.
-            s.dirty |= idle;
+            s.dirty |= self.scenes.idle(&s.file, now);
         }
     }
 }

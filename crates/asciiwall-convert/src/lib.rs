@@ -3,14 +3,19 @@
 //! Decoding and scaling are done by the `ffmpeg` and `ffprobe` command-line
 //! tools, so asciiwall itself never links a video library. ffmpeg scales the
 //! source straight down to one pixel per cell (area averaging), and each pixel
-//! becomes a glyph picked by brightness, keeping the pixel's color.
+//! becomes a glyph picked by brightness, keeping the pixel's color. Dark and
+//! strongly colored sources are brightened first (see [`tone`]).
+
+mod tone;
 
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
 use asciiwall_core::{CELL_BYTES, DEFAULT_CHARSET, Header, Writer};
+
+use tone::{Histogram, Tone};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -29,6 +34,9 @@ pub struct Options {
     pub color_bits: u8,
     /// Use bright glyphs for dark pixels (for light backgrounds).
     pub invert: bool,
+    /// Brighten dark and strongly colored sources, which would otherwise get
+    /// sparse glyphs and look dim.
+    pub auto_brightness: bool,
     /// Only convert the first N seconds.
     pub max_seconds: Option<f64>,
     /// zstd level, 1-22.
@@ -46,6 +54,7 @@ impl Default for Options {
             cell_aspect: 0.5,
             color_bits: 6,
             invert: false,
+            auto_brightness: true,
             max_seconds: None,
             level: 12,
         }
@@ -58,15 +67,17 @@ pub struct Probe {
     pub height: u32,
     /// `None` for still images or when ffprobe does not know.
     pub fps: Option<f64>,
+    /// Seconds, when known.
+    pub duration: Option<f64>,
     pub still: bool,
 }
 
 pub fn probe(input: &Path) -> Result<Probe> {
-    let out = Command::new("ffprobe")
+    let out = tool("ffprobe")
         .args(["-v", "error", "-select_streams", "v:0"])
         .args([
             "-show_entries",
-            "stream=width,height,avg_frame_rate:format=format_name",
+            "stream=width,height,avg_frame_rate:format=format_name,duration",
         ])
         .args(["-of", "default=noprint_wrappers=1"])
         .arg(input)
@@ -81,11 +92,13 @@ pub fn probe(input: &Path) -> Result<Probe> {
     }
 
     let (mut width, mut height, mut fps, mut format) = (0, 0, None, String::new());
+    let mut duration = None;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         match line.split_once('=') {
             Some(("width", v)) => width = v.trim().parse().unwrap_or(0),
             Some(("height", v)) => height = v.trim().parse().unwrap_or(0),
             Some(("avg_frame_rate", v)) => fps = parse_rate(v.trim()),
+            Some(("duration", v)) => duration = v.trim().parse().ok().filter(|d| *d > 0.0),
             Some(("format_name", v)) => format = v.trim().to_owned(),
             _ => {}
         }
@@ -100,6 +113,7 @@ pub fn probe(input: &Path) -> Result<Probe> {
         width,
         height,
         fps: if still { None } else { fps },
+        duration: if still { None } else { duration },
         still,
     })
 }
@@ -108,6 +122,22 @@ fn parse_rate(s: &str) -> Option<f64> {
     let (n, d) = s.split_once('/').unwrap_or((s, "1"));
     let (n, d): (f64, f64) = (n.parse().ok()?, d.parse().ok()?);
     (n > 0.0 && d > 0.0).then_some(n / d)
+}
+
+/// `name` from the `PATH`. Apps opened from the Finder or the Dock get a
+/// `PATH` without the package managers that install ffmpeg on macOS, so look
+/// there too.
+fn tool(name: &str) -> Command {
+    const MAC_DIRS: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"];
+    let in_dir = |dir: &Path| Some(dir.join(name)).filter(|p| p.is_file());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if cfg!(target_os = "macos")
+        && !std::env::split_paths(&path).any(|d| in_dir(&d).is_some())
+        && let Some(found) = MAC_DIRS.iter().find_map(|d| in_dir(Path::new(d)))
+    {
+        return Command::new(found);
+    }
+    Command::new(name)
 }
 
 fn missing_tool(e: std::io::Error, tool: &str) -> anyhow::Error {
@@ -119,8 +149,33 @@ fn missing_tool(e: std::io::Error, tool: &str) -> anyhow::Error {
 }
 
 /// Converts `input` to an `.asc` file. `progress` gets the number of frames
-/// written so far.
+/// written so far. `output` only changes once the conversion has succeeded.
 pub fn convert(
+    input: &Path,
+    output: &Path,
+    opts: &Options,
+    progress: impl FnMut(u32),
+) -> Result<Header> {
+    write_whole(output, |part| convert_to(input, part, opts, progress))
+}
+
+/// Runs `write` on a path next to `output` and moves the file into place if
+/// it succeeds, so nobody lists or plays a file that is still being written.
+fn write_whole<T>(output: &Path, write: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let mut part = output.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let result = write(&part).and_then(|r| {
+        std::fs::rename(&part, output).with_context(|| format!("writing {}", output.display()))?;
+        Ok(r)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
+}
+
+fn convert_to(
     input: &Path,
     output: &Path,
     opts: &Options,
@@ -162,7 +217,13 @@ pub fn convert(
         filter = format!("fps={fps_num}/{fps_den},{filter}");
     }
 
-    let mut cmd = Command::new("ffmpeg");
+    let tone = if opts.auto_brightness {
+        Tone::fit(&sample(input, &src, cols, rows, opts.max_seconds))
+    } else {
+        Tone::NEUTRAL
+    };
+
+    let mut cmd = tool("ffmpeg");
     cmd.args(["-v", "error", "-nostdin", "-i"]).arg(input);
     cmd.args(["-an", "-sn", "-vf", &filter]);
     if src.still {
@@ -195,7 +256,7 @@ pub fn convert(
     };
     let mut writer = Writer::create(output, header, opts.level)?;
 
-    let lut = glyph_lut(glyph_count, opts.invert);
+    let lut = tone.glyph_lut(glyph_count, opts.invert);
     let mask = 0xFFu8 << (8 - opts.color_bits);
     let cells = cols as usize * rows as usize;
     let mut rgb = vec![0u8; cells * 3];
@@ -210,13 +271,11 @@ pub fn convert(
         }
         let (pixels, _) = rgb.as_chunks::<3>();
         let (cells_out, _) = frame.as_chunks_mut::<CELL_BYTES>();
-        for (&[r, g, b], cell) in pixels.iter().zip(cells_out) {
-            // Rec. 709 luma, integer math.
-            let luma = (r as u32 * 54 + g as u32 * 183 + b as u32 * 19) >> 8;
-            cell[0] = lut[luma as usize];
-            cell[1] = r & mask;
-            cell[2] = g & mask;
-            cell[3] = b & mask;
+        for (&rgb, cell) in pixels.iter().zip(cells_out) {
+            cell[0] = lut[tone.level(rgb) as usize];
+            for (out, v) in cell[1..].iter_mut().zip(tone.color(rgb)) {
+                *out = v & mask;
+            }
         }
         writer.push(&frame)?;
         written += 1;
@@ -244,14 +303,57 @@ pub fn convert(
     writer.finish()
 }
 
-/// Maps luma 0-255 to a glyph index.
-fn glyph_lut(n: usize, invert: bool) -> [u8; 256] {
-    let mut lut = [0u8; 256];
-    for (l, slot) in lut.iter_mut().enumerate() {
-        let i = (l * (n - 1) + 127) / 255;
-        *slot = if invert { (n - 1 - i) as u8 } else { i as u8 };
+/// How bright the source is, from frames spread over the part that will be
+/// converted. Every problem just means fewer samples: the conversion itself
+/// reports what is wrong with a file.
+fn sample(input: &Path, src: &Probe, cols: u16, rows: u16, max_seconds: Option<f64>) -> Histogram {
+    const SAMPLES: usize = 12;
+    const WORKERS: usize = 4;
+    let grab = |before: &[&str], after: &[&str], fps: &str| -> Vec<u8> {
+        let out = tool("ffmpeg")
+            .args(["-v", "error", "-nostdin"])
+            .args(before)
+            .arg("-i")
+            .arg(input)
+            .args(["-an", "-sn", "-vf"])
+            .arg(format!("{fps}scale={cols}:{rows}:flags=area"))
+            .args(after)
+            .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        out.map(|o| o.stdout).unwrap_or_default()
+    };
+    let one = ["-frames:v", "1"];
+    let mut histogram = Histogram::default();
+    if src.still {
+        histogram.add(&grab(&[], &one, ""));
+        return histogram;
     }
-    lut
+    let Some(duration) = src.duration else {
+        histogram.add(&grab(&[], &["-t", "30"], "fps=1,"));
+        return histogram;
+    };
+    let length = max_seconds.map_or(duration, |m| m.min(duration));
+    let at = |i: usize| (length * (i as f64 + 0.5) / SAMPLES as f64).to_string();
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|w| {
+                let (grab, at) = (&grab, &at);
+                s.spawn(move || {
+                    let mine = (w..SAMPLES).step_by(WORKERS);
+                    mine.map(|i| grab(&["-ss", &at(i)], &one, ""))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for w in workers {
+            for frame in w.join().unwrap_or_default() {
+                histogram.add(&frame);
+            }
+        }
+    });
+    histogram
 }
 
 #[cfg(test)]
@@ -266,11 +368,29 @@ mod tests {
     }
 
     #[test]
-    fn lut_covers_charset() {
-        let lut = glyph_lut(10, false);
-        assert_eq!((lut[0], lut[255]), (0, 9));
-        let inv = glyph_lut(10, true);
-        assert_eq!((inv[0], inv[255]), (9, 0));
-        assert_eq!(glyph_lut(1, false)[200], 0);
+    fn output_is_replaced_only_when_complete() {
+        let dir = std::env::temp_dir().join(format!("asciiwall-convert-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("a.asc");
+        let read = || std::fs::read_to_string(&out).unwrap();
+        std::fs::write(&out, "old").unwrap();
+
+        let failed: Result<()> = write_whole(&out, |part| {
+            std::fs::write(part, "half")?;
+            bail!("no more")
+        });
+        assert!(failed.is_err());
+        assert_eq!(read(), "old");
+
+        write_whole(&out, |part| {
+            std::fs::write(part, "new")?;
+            assert_eq!(read(), "old");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read(), "new");
+        // Nothing else is left behind.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

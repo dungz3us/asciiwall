@@ -105,7 +105,7 @@ export default class AsciiwallExtension extends Extension {
 
         const argv = [binary, 'daemon'];
         Main.layoutManager.monitors.forEach((m, i) => {
-            argv.push('--monitor', `${i}:${m.width}x${m.height}`);
+            argv.push('--monitor', `${i}:${m.width}x${m.height}@${m.x},${m.y}`);
         });
 
         let client;
@@ -224,8 +224,6 @@ export default class AsciiwallExtension extends Extension {
         const id = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
             this._timeouts.delete(id);
             this._lowerQueued = false;
-        this._coverQueued = false;
-        this._covered = false;
             const stack = global.display.sort_windows_by_stacking(
                 global.display.list_all_windows());
             let other = false;

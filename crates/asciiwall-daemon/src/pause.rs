@@ -4,18 +4,18 @@
 //!   every monitor and `SIGUSR2` when the wallpaper shows again (the GNOME
 //!   extension does). The handlers are installed in every daemon mode, so
 //!   these signals never kill it, even with the policy turned off. The layer
-//!   backend also reports it itself, through [`Handle::set_covered`].
-//! - **Battery** (Linux): the power supplies in sysfs are read every few
-//!   seconds; "on battery" means there is a mains adapter and it is offline.
+//!   and macOS backends report it themselves, through [`Handle::set_covered`].
+//! - **Battery** (Linux, macOS): the power supplies (sysfs, IOKit) are read
+//!   every few seconds; "on battery" means the mains adapter is offline.
 
 use std::sync::{Arc, Mutex};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Duration;
 
 use anyhow::Result;
 use asciiwall_config::Pause;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const BATTERY_POLL: Duration = Duration::from_secs(5);
 
 type Notify = Box<dyn Fn(bool) + Send + Sync>;
@@ -90,7 +90,7 @@ pub fn watch(policy: Pause, notify: impl Fn(bool) + Send + Sync + 'static) -> Re
             })?;
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if policy.battery && on_battery().is_some() {
         let inner = inner.clone();
         std::thread::Builder::new()
@@ -123,4 +123,31 @@ fn on_battery() -> Option<bool> {
         }
     }
     found.then_some(true)
+}
+
+/// `Some(true)` when the Mac draws from its battery, `None` when it has none
+/// (a desktop computer).
+#[cfg(target_os = "macos")]
+fn on_battery() -> Option<bool> {
+    use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType};
+    use std::ptr::NonNull;
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPSCopyPowerSourcesInfo() -> Option<NonNull<CFType>>;
+        fn IOPSCopyPowerSourcesList(info: &CFType) -> Option<NonNull<CFArray>>;
+        fn IOPSGetProvidingPowerSourceType(info: &CFType) -> Option<NonNull<CFString>>;
+    }
+
+    // SAFETY: the signatures match IOPowerSources.h. "Copy" functions return
+    // an owned object, "Get" one that lives as long as `info`.
+    unsafe {
+        let info = CFRetained::from_raw(IOPSCopyPowerSourcesInfo()?);
+        let sources = CFRetained::from_raw(IOPSCopyPowerSourcesList(&info)?);
+        if sources.is_empty() {
+            return None;
+        }
+        let kind = IOPSGetProvidingPowerSourceType(&info)?;
+        Some(kind.as_ref().to_string() == "Battery Power")
+    }
 }

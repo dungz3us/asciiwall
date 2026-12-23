@@ -1,5 +1,6 @@
 # Checks every push and pull request inside the same Docker image as `./dev`,
-# so CI sees exactly the local toolchain. Pushes to `beta` and `stable` run
+# so CI sees exactly the local toolchain, and natively on macOS, whose
+# wallpaper backend the image cannot build. Pushes to `beta` and `stable` run
 # these checks through release.yml instead.
 name: CI
 
@@ -53,3 +54,28 @@ jobs:
 
       - name: Test
         run: ./dev cargo test --workspace --locked
+
+  check-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Update Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: macos-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: macos-cargo-
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked

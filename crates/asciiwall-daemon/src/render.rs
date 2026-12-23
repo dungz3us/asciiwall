@@ -1,4 +1,5 @@
-//! GPU side: one shared device and grid texture, one [`View`] per output.
+//! GPU side: one shared device, one [`Grid`] per wallpaper file, one [`View`]
+//! per output.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -54,25 +55,53 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub adapter: wgpu::Adapter,
-    header: Header,
     /// Set before creating views; existing views keep their style.
     pub style: Style,
-    glyphs: Vec<char>,
     fonts: Vec<Font>,
-    cells: wgpu::Texture,
-    cells_view: wgpu::TextureView,
     bind_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
 }
 
+/// The cells of the frame that a wallpaper file is showing, one texel each.
+pub struct Grid {
+    cols: u16,
+    rows: u16,
+    glyphs: Vec<char>,
+    cells: wgpu::Texture,
+    cells_view: wgpu::TextureView,
+}
+
+impl Grid {
+    pub fn new(gpu: &Gpu, header: &Header) -> Self {
+        let cells = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("cells"),
+            size: wgpu::Extent3d {
+                width: header.cols as u32,
+                height: header.rows as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        Grid {
+            cols: header.cols,
+            rows: header.rows,
+            glyphs: header.glyphs(),
+            cells_view: cells.create_view(&Default::default()),
+            cells,
+        }
+    }
+}
+
 impl Gpu {
-    pub fn new(
-        instance: &wgpu::Instance,
-        surface: Option<&wgpu::Surface<'_>>,
-        header: &Header,
-    ) -> Result<Self> {
+    pub fn new(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self> {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: false,
@@ -89,23 +118,6 @@ impl Gpu {
             ..Default::default()
         }))
         .context("could not open the GPU device")?;
-
-        let cells = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("cells"),
-            size: wgpu::Extent3d {
-                width: header.cols as u32,
-                height: header.rows as u32,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Uint,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let cells_view = cells.create_view(&Default::default());
 
         let texture_entry = |binding, sample_type| wgpu::BindGroupLayoutEntry {
             binding,
@@ -148,12 +160,8 @@ impl Gpu {
             device,
             queue,
             adapter,
-            glyphs: header.glyphs(),
-            header: header.clone(),
             style: Style::default(),
             fonts: atlas::load_fonts(),
-            cells,
-            cells_view,
             bind_layout,
             pipeline_layout,
             shader,
@@ -161,11 +169,11 @@ impl Gpu {
         })
     }
 
-    /// Uploads one decoded frame to the grid texture.
-    pub fn upload(&self, frame: &[u8]) {
-        let (cols, rows) = (self.header.cols as u32, self.header.rows as u32);
+    /// Uploads one decoded frame.
+    pub fn upload(&self, grid: &Grid, frame: &[u8]) {
+        let (cols, rows) = (grid.cols as u32, grid.rows as u32);
         self.queue.write_texture(
-            self.cells.as_image_copy(),
+            grid.cells.as_image_copy(),
             frame,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
@@ -252,9 +260,15 @@ impl Gpu {
         self.queue.submit([encoder.finish()]);
     }
 
-    /// Renders the current frame at `width` x `height` and reads it back as
-    /// tightly packed RGBA. Used for `asciiwall snapshot` and tests.
-    pub fn snapshot(&mut self, width: u32, height: u32, live: Live) -> Result<Vec<u8>> {
+    /// Renders the current frame of `grid` at `width` x `height` and reads it
+    /// back as tightly packed RGBA. Used for `asciiwall snapshot` and tests.
+    pub fn snapshot(
+        &mut self,
+        grid: &Grid,
+        width: u32,
+        height: u32,
+        live: Live,
+    ) -> Result<Vec<u8>> {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("snapshot"),
@@ -271,7 +285,7 @@ impl Gpu {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        let view = View::new(self, width, height);
+        let view = View::new(self, grid, width, height);
         self.draw(
             &view,
             &texture.create_view(&Default::default()),
@@ -325,13 +339,12 @@ pub struct View {
 }
 
 impl View {
-    pub fn new(gpu: &Gpu, width: u32, height: u32) -> Self {
-        let header = &gpu.header;
-        let layout = Layout::cover(header.cols, header.rows, width.max(1), height.max(1));
+    pub fn new(gpu: &Gpu, grid: &Grid, width: u32, height: u32) -> Self {
+        let layout = Layout::cover(grid.cols, grid.rows, width.max(1), height.max(1));
         let max_dim = gpu.device.limits().max_texture_dimension_2d;
         let atlas = atlas::build(
             &gpu.fonts,
-            &gpu.glyphs,
+            &grid.glyphs,
             layout.cell_w,
             layout.cell_h,
             max_dim,
@@ -359,14 +372,14 @@ impl View {
         );
 
         let ints: [i32; 8] = [
-            header.cols as i32,
-            header.rows as i32,
+            grid.cols as i32,
+            grid.rows as i32,
             layout.cell_w as i32,
             layout.cell_h as i32,
             layout.origin_x,
             layout.origin_y,
             atlas.per_row as i32,
-            gpu.glyphs.len() as i32,
+            grid.glyphs.len() as i32,
         ];
         let s = gpu.style.clamped();
         let floats: [f32; 12] = [
@@ -407,7 +420,7 @@ impl View {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&gpu.cells_view),
+                    resource: wgpu::BindingResource::TextureView(&grid.cells_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,

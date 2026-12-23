@@ -2,6 +2,8 @@
 # Run a command inside the asciiwall dev container.
 #   ./dev cargo build --release
 #   ./dev               (interactive shell)
+# The container is Linux. On a Mac it gets its own target directory, because
+# native builds (plain `cargo build`) use target/ and would be overwritten.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -14,10 +16,14 @@ fi
 tty_flags=(-i)
 [ -t 0 ] && [ -t 1 ] && tty_flags=(-it)
 
+target=/work/target
+[ "$(uname -s)" = Darwin ] && target=/work/target/linux
+
 exec docker run --rm "${tty_flags[@]}" \
     --user "$(id -u):$(id -g)" \
     -v "$PWD:/work" -w /work \
     -e CARGO_HOME=/work/.cargo-home \
+    -e CARGO_TARGET_DIR="$target" \
     -e HOME=/tmp \
     -e TERM -e COLORTERM \
     "$IMAGE" "${@:-bash}"

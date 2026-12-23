@@ -287,8 +287,8 @@ struct App {
     pause: PauseConfig,
     field: usize,
     focus: Focus,
-    /// The configured wallpaper, to mark it in the list.
-    current: Option<PathBuf>,
+    /// The wallpapers on any screen, to mark them in the list.
+    current: Vec<PathBuf>,
     /// Text being typed for "convert", when the prompt is open.
     input: Option<String>,
     job: Option<Job>,
@@ -307,17 +307,17 @@ impl App {
             pause: config.pause,
             field: 0,
             focus: Focus::Files,
-            current: config.wallpaper,
+            current: config.wallpapers.files().map(PathBuf::from).collect(),
             input: None,
             job: None,
             save_at: None,
             status: None,
         };
-        app.rescan(app.current.clone());
+        app.rescan(app.current.first().cloned());
         Ok(app)
     }
 
-    /// Lists the data directory (plus the current wallpaper, wherever it is)
+    /// Lists the data directory (plus the current wallpapers, wherever they are)
     /// and selects `select` if present.
     fn rescan(&mut self, select: Option<PathBuf>) {
         let mut paths: Vec<PathBuf> = config::data_dir()
@@ -328,11 +328,10 @@ impl App {
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("asc")))
             .collect();
-        if let Some(cur) = &self.current
-            && cur.exists()
-            && !paths.contains(cur)
-        {
-            paths.push(cur.clone());
+        for cur in &self.current {
+            if cur.exists() && !paths.contains(cur) {
+                paths.push(cur.clone());
+            }
         }
         paths.sort();
         self.entries = paths.into_iter().map(Entry::load).collect();
@@ -549,20 +548,18 @@ impl App {
     fn set_wallpaper(&mut self, path: Option<PathBuf>) {
         let result = (|| -> Result<()> {
             let mut config = Config::load()?;
-            config.wallpaper = match &path {
-                Some(p) => Some(p.canonicalize()?),
-                None => None,
-            };
+            let file = path.as_ref().map(|p| p.canonicalize()).transpose()?;
+            config.wallpapers.set(None, file);
             config.save()
         })();
         match (result, path) {
             (Err(e), _) => self.error(format!("{e:#}")),
             (Ok(()), Some(p)) => {
-                self.current = p.canonicalize().ok();
+                self.current = p.canonicalize().into_iter().collect();
                 self.info("wallpaper set; the desktop updates in a moment");
             }
             (Ok(()), None) => {
-                self.current = None;
+                self.current.clear();
                 self.info("wallpaper removed");
             }
         }
@@ -640,7 +637,7 @@ impl App {
             .entries
             .iter()
             .map(|e| {
-                let active = self.current.as_ref() == Some(&e.path);
+                let active = self.current.contains(&e.path);
                 let mark = if active {
                     Span::styled("● ", Style::new().fg(Color::Green))
                 } else {

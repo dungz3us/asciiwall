@@ -5,6 +5,7 @@
 //! GNOME extension watches it; the standalone daemon polls it), so edits made
 //! by `asciiwall set`, `asciiwall style` or the TUI take effect immediately.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -75,11 +76,66 @@ impl Style {
     }
 }
 
+/// Which `.asc` file each screen shows.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wallpapers {
+    /// Shown on every screen that is not in `screens`.
+    #[serde(rename = "wallpaper", skip_serializing_if = "Option::is_none")]
+    pub default: Option<PathBuf>,
+    /// Exceptions by screen: a connector (`DP-1`) on Linux, a display's UUID
+    /// on macOS. An empty path leaves that screen alone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub screens: BTreeMap<String, PathBuf>,
+}
+
+impl Wallpapers {
+    /// The same file on every screen.
+    pub fn everywhere(file: PathBuf) -> Self {
+        Wallpapers {
+            default: Some(file),
+            screens: BTreeMap::new(),
+        }
+    }
+
+    /// What the screen `id` shows. Screens that cannot be told apart get the
+    /// default.
+    pub fn on(&self, id: Option<&str>) -> Option<&Path> {
+        match id.and_then(|id| self.screens.get(id)) {
+            Some(file) if file.as_os_str().is_empty() => None,
+            Some(file) => Some(file),
+            None => self.default.as_deref(),
+        }
+    }
+
+    /// Shows `file`, or nothing, on one screen; or on all of them, which
+    /// forgets the exceptions.
+    pub fn set(&mut self, screen: Option<&str>, file: Option<PathBuf>) {
+        let Some(id) = screen else {
+            self.default = file;
+            self.screens.clear();
+            return;
+        };
+        if file == self.default {
+            self.screens.remove(id);
+        } else {
+            self.screens.insert(id.into(), file.unwrap_or_default());
+        }
+    }
+
+    /// Every file in use, the default first.
+    pub fn files(&self) -> impl Iterator<Item = &Path> {
+        self.default
+            .iter()
+            .chain(self.screens.values())
+            .map(PathBuf::as_path)
+            .filter(|f| !f.as_os_str().is_empty())
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Config {
-    /// The `.asc` file shown as wallpaper.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wallpaper: Option<PathBuf>,
+    #[serde(flatten)]
+    pub wallpapers: Wallpapers,
     /// Override the wallpaper's frame rate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fps: Option<f64>,
@@ -98,7 +154,7 @@ pub struct Config {
 /// When the wallpaper stops animating (it keeps showing its current frame).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pause {
-    /// When windows cover every monitor (GNOME only for now).
+    /// When windows cover every monitor.
     pub covered: bool,
     /// When the computer runs on battery.
     pub battery: bool,
@@ -199,7 +255,7 @@ impl StyleConfig {
     }
 }
 
-fn home() -> Result<PathBuf> {
+pub fn home() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .context("HOME is not set")
@@ -276,17 +332,57 @@ mod tests {
     #[test]
     fn roundtrip() {
         let c = Config {
-            wallpaper: Some("/tmp/a.asc".into()),
+            wallpapers: Wallpapers::everywhere("/tmp/a.asc".into()),
             ..Default::default()
         };
         let text = toml::to_string_pretty(&c).unwrap();
         assert_eq!(text.trim(), r#"wallpaper = "/tmp/a.asc""#);
         let back: Config = toml::from_str(&text).unwrap();
-        assert_eq!(back.wallpaper, c.wallpaper);
+        assert_eq!(back.wallpapers, c.wallpapers);
         let empty: Config = toml::from_str("").unwrap();
-        assert!(empty.wallpaper.is_none());
+        assert_eq!(empty.wallpapers, Wallpapers::default());
         assert_eq!(empty.style.resolve(), Style::default());
         assert_eq!(empty.pause.resolve(), Pause::default());
+    }
+
+    #[test]
+    fn screens_have_their_own_wallpaper() {
+        let (a, b) = (Path::new("/a.asc"), Path::new("/b.asc"));
+        let mut w = Wallpapers::everywhere(a.into());
+        w.set(Some("LG (2)"), Some(b.into()));
+        w.set(Some("DP-1"), None);
+        assert_eq!(w.on(Some("LG (2)")), Some(b));
+        assert_eq!(w.on(Some("DP-1")), None);
+        assert_eq!((w.on(Some("other")), w.on(None)), (Some(a), Some(a)));
+        assert_eq!(w.files().collect::<Vec<_>>(), [a, b]);
+
+        // Next to every other setting, and back from the file.
+        let c = Config {
+            wallpapers: w.clone(),
+            fps: Some(12.0),
+            style: StyleConfig::from_style(Style::PLAIN),
+            pause: PauseConfig {
+                battery: Some(false),
+                ..Default::default()
+            },
+            lock_screen: Some(true),
+        };
+        let text = toml::to_string_pretty(&c).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.wallpapers, w, "{text}");
+        assert_eq!((back.fps, back.lock_screen), (Some(12.0), Some(true)));
+        assert_eq!((back.style, back.pause), (c.style, c.pause));
+
+        // The same as the default is no exception; "all" forgets them.
+        w.set(Some("LG (2)"), Some(a.into()));
+        assert!(!w.screens.contains_key("LG (2)"));
+        w.set(None, Some(b.into()));
+        assert_eq!(w, Wallpapers::everywhere(b.into()));
+        w.set(None, None);
+        assert_eq!(w, Wallpapers::default());
+        // Only one screen has a wallpaper.
+        w.set(Some("DP-1"), Some(a.into()));
+        assert_eq!((w.on(Some("DP-1")), w.on(Some("DP-2"))), (Some(a), None));
     }
 
     #[test]

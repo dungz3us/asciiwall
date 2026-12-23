@@ -8,10 +8,11 @@ use std::time::Instant;
 use anyhow::Result;
 
 use crate::player::Player;
-use crate::{Gpu, Live, Style, View};
+use crate::{Gpu, Grid, Live, Style, View};
 
 pub struct Offscreen {
     target: Option<Target>,
+    grid: Grid,
     gpu: Gpu,
     _instance: wgpu::Instance,
     player: Player,
@@ -35,17 +36,18 @@ impl Offscreen {
     /// Opens `file` and starts playing it (the reveal starts now).
     pub fn open(file: &Path, style: Style) -> Result<Self> {
         let mut player = Player::open(file, None, style)?;
-        let header = player.header().clone();
-        let (instance, gpu, _) = crate::create_gpu(&header, player.style(), |backends| {
+        let (instance, gpu, _) = crate::create_gpu(player.style(), |backends| {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends,
                 ..wgpu::InstanceDescriptor::new_without_display_handle()
             });
             Ok((instance, Vec::new()))
         })?;
-        gpu.upload(player.begin()?);
+        let grid = Grid::new(&gpu, player.header());
+        gpu.upload(&grid, player.begin()?);
         Ok(Offscreen {
             target: None,
+            grid,
             gpu,
             _instance: instance,
             player,
@@ -82,7 +84,7 @@ impl Offscreen {
         let (width, height) = (width.max(1), height.max(1));
         let now = Instant::now();
         if let Some(frame) = self.player.advance(now)? {
-            self.gpu.upload(frame);
+            self.gpu.upload(&self.grid, frame);
         }
         let live = Live {
             time: self.player.time(now),
@@ -159,7 +161,7 @@ impl Offscreen {
         Target {
             width,
             height,
-            view: View::new(&self.gpu, width, height),
+            view: View::new(&self.gpu, &self.grid, width, height),
             texture_view: texture.create_view(&Default::default()),
             texture,
             buffer,
