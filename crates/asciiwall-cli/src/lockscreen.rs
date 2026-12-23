@@ -52,7 +52,7 @@ fn key(file: &Path, style: Style, width: u32, height: u32) -> u64 {
     h.finish()
 }
 
-fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+pub fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
     let tmp = path.with_extension("png.tmp");
     let out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
     let mut encoder = png::Encoder::new(out, width, height);

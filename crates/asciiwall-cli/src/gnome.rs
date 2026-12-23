@@ -32,22 +32,38 @@ fn metadata(binary: &Path) -> String {
 pub fn install(binary: &Path) -> Result<()> {
     let dir = config::gnome_extensions_dir()?.join(UUID);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    std::fs::write(dir.join("extension.js"), EXTENSION_JS)?;
-    std::fs::write(dir.join("metadata.json"), metadata(binary))?;
+    let files = [
+        ("extension.js", EXTENSION_JS.to_string()),
+        ("metadata.json", metadata(binary)),
+    ];
+    let updated = replaces_older(&dir, &files);
+    for (name, contents) in &files {
+        std::fs::write(dir.join(name), contents)?;
+    }
     println!("installed the GNOME extension to {}", dir.display());
     println!("it will run {}", binary.display());
 
     if enable_now() {
         println!("extension enabled");
+        if updated {
+            println!("GNOME keeps running the previous version of the extension until you");
+            println!("log out and back in.");
+        }
     } else {
         add_to_enabled_list()?;
         println!("extension marked as enabled.");
         println!("GNOME only discovers new extensions at login: log out and back in once.");
     }
-    if config::Config::load()?.wallpapers.files().next().is_none() {
-        println!("\nnext: asciiwall set <image, video or .asc file>");
-    }
     Ok(())
+}
+
+/// Whether `dir` already holds an installed extension that differs from
+/// `files`: gnome-shell keeps the code (and the binary path) it loaded at
+/// login, so such an update only takes effect after logging in again.
+fn replaces_older(dir: &Path, files: &[(&str, String)]) -> bool {
+    files
+        .iter()
+        .any(|(name, new)| std::fs::read_to_string(dir.join(name)).is_ok_and(|old| old != *new))
 }
 
 pub fn is_installed() -> bool {
@@ -110,5 +126,19 @@ mod tests {
         );
         assert!(m.contains(UUID));
         assert!(m.trim_end().ends_with('}'));
+    }
+
+    #[test]
+    fn update_detected_only_when_contents_change() {
+        let dir = std::env::temp_dir().join(format!("asciiwall-gnome-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(dir.join("extension.js"));
+        let files = [("extension.js", "new".to_string())];
+        assert!(!replaces_older(&dir, &files), "first install");
+        std::fs::write(dir.join("extension.js"), "new").unwrap();
+        assert!(!replaces_older(&dir, &files), "same version");
+        std::fs::write(dir.join("extension.js"), "old").unwrap();
+        assert!(replaces_older(&dir, &files), "older version");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

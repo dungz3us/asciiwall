@@ -152,7 +152,9 @@ pub fn install() -> Result<()> {
         );
         println!("      export PATH=\"$HOME/.local/bin:$PATH\"");
     }
-    println!("\nnext: open the asciiwall app, or run: asciiwall set <video or image>");
+    if config::Config::load()?.wallpapers.files().next().is_none() {
+        println!("\nnext: open the asciiwall app, or run: asciiwall set <video or image>");
+    }
     Ok(())
 }
 

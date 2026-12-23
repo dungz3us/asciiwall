@@ -98,7 +98,7 @@ enum Command {
         #[command(flatten)]
         style: StyleArgs,
     },
-    /// Render the first frame of an .asc file to a PPM image
+    /// Render the first frame of an .asc file to an image (PNG if the output ends in .png, else PPM)
     Snapshot {
         file: PathBuf,
         #[arg(short, long)]
@@ -531,7 +531,14 @@ fn main() -> Result<()> {
                 mouse: pointer,
             };
             let rgba = asciiwall_daemon::snapshot(&file, w, h, style.resolve()?, live)?;
-            write_ppm(&output, w, h, &rgba)?;
+            let png = output
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+            if png {
+                lockscreen::write_png(&output, w, h, &rgba)?;
+            } else {
+                write_ppm(&output, w, h, &rgba)?;
+            }
             println!("wrote {} ({w}x{h})", output.display());
         }
         Command::Info { file } => print_info(&file)?,
@@ -583,7 +590,12 @@ fn main() -> Result<()> {
         Command::Update { check, beta, force } => install::update(check, beta, force)?,
         Command::Gnome {
             action: GnomeAction::Install,
-        } => gnome::install(&std::env::current_exe()?.canonicalize()?)?,
+        } => {
+            gnome::install(&std::env::current_exe()?.canonicalize()?)?;
+            if Config::load()?.wallpapers.files().next().is_none() {
+                println!("\nnext: asciiwall set <image, video or .asc file>");
+            }
+        }
         Command::Gnome {
             action: GnomeAction::Uninstall,
         } => gnome::uninstall()?,
