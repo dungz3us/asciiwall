@@ -16,8 +16,8 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSEvent, NSEventMask, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowOcclusionState,
+    NSEvent, NSEventMask, NSScreen, NSView, NSWindow, NSWindowAnimationBehavior,
+    NSWindowCollectionBehavior, NSWindowOcclusionState,
 };
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType, CFUUID, CGRect};
 use objc2_core_graphics::{
@@ -245,6 +245,9 @@ fn pin(window: &NSWindow, frame: CGRect) {
     // Clicks belong to the Finder's desktop.
     window.setIgnoresMouseEvents(true);
     window.setCanHide(false);
+    // Without the zoom on opening: it stops halfway while the display sleeps,
+    // which is also when a changed screen layout restarts the daemon.
+    window.setAnimationBehavior(NSWindowAnimationBehavior::None);
     window.setFrame_display(frame, false);
 }
 
