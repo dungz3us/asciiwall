@@ -177,7 +177,7 @@ asciiwall convert clip.mp4 -c 200 -t 30   # → clip.asc (200 columns, first 30 
 asciiwall convert photo.jpg                # stills work too
 asciiwall play clip.asc                    # in a truecolor terminal (q to quit)
 asciiwall preview clip.asc                 # in a window, rendered like the wallpaper
-asciiwall snapshot clip.asc -o frame.ppm   # first frame as an image, no display needed
+asciiwall snapshot clip.asc -o frame.png   # first frame as an image (.png, else PPM), no display needed
 asciiwall info clip.asc
 ```
 
