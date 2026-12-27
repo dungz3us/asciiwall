@@ -5,12 +5,36 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use asciiwall_config::{self as config, Style};
+use asciiwall_config::{self as config, Playlist, Style};
 
 const SCHEMA: &str = "org.gnome.desktop.background";
 const PREFIX: &str = "lockscreen-";
+
+/// Keeps the lock screen on the wallpaper: `file`, or whatever the playlist
+/// shows, updated whenever it moves on. Runs for the life of the daemon.
+pub fn follow(file: PathBuf, playlist: &Playlist, style: Style, size: (u32, u32)) {
+    let mut file = file;
+    loop {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let next = playlist.at(now.as_secs()).map(|(f, next)| {
+            file = f.to_path_buf();
+            next
+        });
+        if let Err(e) = update(&file, style, size) {
+            eprintln!("asciiwall: lock screen image not updated: {e:#}");
+        }
+        let Some(next) = next else { return };
+        // A little after the daemon's own switch, which is not a race: each
+        // side reads the same clock.
+        let wait = Duration::from_secs(next).saturating_sub(now) + Duration::from_secs(1);
+        std::thread::sleep(wait);
+    }
+}
 
 /// Renders `file` as it looks a moment into playback (after any reveal) and
 /// makes it the GNOME background. Does nothing if that image is already set.

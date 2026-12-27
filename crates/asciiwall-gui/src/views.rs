@@ -30,6 +30,8 @@ const MARGIN: f32 = 24.0;
 /// The window buttons sit on top of the content on macOS; other systems
 /// draw their own title bar above it.
 const TITLE_BAR: f32 = if cfg!(target_os = "macos") { 28.0 } else { 8.0 };
+/// The stops of the playlist's "Change every" slider, in minutes.
+const EVERY: [f64; 10] = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 240.0, 1440.0];
 
 impl App {
     /// Everything left of the settings: title, preview, library.
@@ -390,6 +392,9 @@ impl App {
         if let Some(text) = entry.length() {
             badge(ui, thumb.right_bottom() - vec2(6.0, 6.0), &text);
         }
+        if let Some(n) = self.playlist.files.iter().position(|f| *f == entry.path) {
+            tag(ui, thumb.left_top() + vec2(6.0, 6.0), n + 1);
+        }
 
         let color = match &entry.header {
             None => theme::ERROR,
@@ -446,6 +451,9 @@ impl App {
         changed |= card(ui, |ui| self.sliders(ui, EFFECTS..FIELDS.len()));
 
         ui.add_space(22.0);
+        changed |= self.playlist_settings(ui);
+
+        ui.add_space(22.0);
         section(ui, "Pause", |_| false);
         let p = self.pause.resolve();
         let (mut covered, mut battery) = (p.covered, p.battery);
@@ -487,6 +495,92 @@ impl App {
         if changed {
             self.mark_dirty();
         }
+    }
+
+    /// The files that take turns, how often, in what order. Returns whether
+    /// a setting changed (the list itself saves through `toggle_playlist`).
+    fn playlist_settings(&mut self, ui: &mut Ui) -> bool {
+        let n = self.playlist.files.len();
+        let clear = section(ui, "Playlist", |ui| {
+            n > 0
+                && widgets::text_button(ui, "Clear")
+                    .on_hover_text("Empty the playlist; the wallpaper stays as set")
+                    .clicked()
+        });
+        if clear {
+            self.playlist.files.clear();
+            self.update_showing();
+            return true;
+        }
+        let selected = self.selected_entry().map(|e| e.path.clone());
+        let listed = selected
+            .as_ref()
+            .is_some_and(|p| self.playlist.files.contains(p));
+        let mut toggle = false;
+        let mut changed = false;
+        card(ui, |ui| {
+            let words = match n {
+                0 => "Wallpapers from the library can take turns.".to_string(),
+                1 => "1 wallpaper so far; add another to take turns.".to_string(),
+                n => format!("{n} wallpapers take turns on every screen without one of its own."),
+            };
+            let text = egui::RichText::new(words).color(theme::TEXT_DIM);
+            ui.add(egui::Label::new(text).selectable(false));
+            if selected.is_some() {
+                ui.add_space(10.0);
+                let (text, tip) = if listed {
+                    (
+                        "Remove from playlist",
+                        "Stop showing the selected wallpaper in turns",
+                    )
+                } else {
+                    ("Add to playlist", "Show the selected wallpaper in turns")
+                };
+                toggle = widgets::button(ui, text, Kind::Secondary)
+                    .on_hover_text(tip)
+                    .clicked();
+            }
+            if n == 0 {
+                return;
+            }
+            ui.add_space(10.0);
+            let minutes = self
+                .playlist
+                .every
+                .unwrap_or(asciiwall_config::Playlist::DEFAULT_MINUTES);
+            let nearest = EVERY
+                .iter()
+                .enumerate()
+                .min_by(|a, b| (a.1 - minutes).abs().total_cmp(&(b.1 - minutes).abs()))
+                .map_or(0, |(i, _)| i);
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new("Change every").selectable(false))
+                    .on_hover_text("How long each wallpaper stays");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let text = egui::RichText::new(show_minutes(minutes)).color(theme::TEXT_DIM);
+                    ui.add(egui::Label::new(text).selectable(false));
+                });
+            });
+            let mut stop = nearest as f32;
+            let last = (EVERY.len() - 1) as f32;
+            if widgets::slider(ui, &mut stop, 0.0..=last, 1.0, "Change every") {
+                self.playlist.every = Some(EVERY[stop as usize]);
+                changed = true;
+            }
+            ui.add_space(6.0);
+            let mut shuffle = self.playlist.shuffle.unwrap_or(false);
+            if widgets::switch_row(ui, &mut shuffle, "Shuffle", "A new order every round") {
+                self.playlist.shuffle = Some(shuffle);
+                changed = true;
+            }
+        });
+        if toggle && let Some(p) = selected {
+            self.toggle_playlist(p);
+        }
+        if changed {
+            self.update_showing();
+        }
+        changed
     }
 
     /// A row per style setting: name, value, slider. Returns whether one
@@ -740,6 +834,31 @@ fn badge(ui: &Ui, corner: egui::Pos2, text: &str) {
     let rect = Rect::from_min_max(corner - size, corner);
     p.rect_filled(rect, CornerRadius::same(5), Color32::from_black_alpha(175));
     p.galley(rect.min + vec2(5.0, 2.0), galley, theme::TEXT);
+}
+
+/// The place of a wallpaper in the playlist, in a dot at `corner` (top left).
+fn tag(ui: &Ui, corner: egui::Pos2, n: usize) {
+    let p = ui.painter();
+    let galley = p.layout_no_wrap(n.to_string(), theme::semibold(10.5), theme::BASE);
+    let size = vec2((galley.size().x + 10.0).max(18.0), 18.0);
+    let rect = Rect::from_min_size(corner, size);
+    p.rect_filled(rect, CornerRadius::same(9), theme::ACCENT);
+    p.galley(rect.center() - galley.size() / 2.0, galley, theme::BASE);
+}
+
+fn show_minutes(m: f64) -> String {
+    if m >= 60.0 && (m / 60.0).fract() == 0.0 {
+        let h = m / 60.0;
+        if h == 1.0 {
+            "1 hour".into()
+        } else {
+            format!("{h} hours")
+        }
+    } else if m < 1.0 {
+        format!("{:.0} s", m * 60.0)
+    } else {
+        format!("{m} min")
+    }
 }
 
 /// The value of `FIELDS[i]` in words.

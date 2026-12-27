@@ -527,7 +527,7 @@ fn main() -> Result<()> {
             }
         }
         Command::Screens => {
-            print_screens(&asciiwall_daemon::screens()?, &Config::load()?.wallpapers)
+            print_screens(&asciiwall_daemon::screens()?, &Config::load()?.showing())
         }
         Command::Style { style, reset } => {
             let mut config = Config::load()?;
@@ -602,14 +602,10 @@ fn main() -> Result<()> {
                 config.wallpapers = Wallpapers::everywhere(file);
                 config.playlist = Default::default();
             }
+            asciiwall_daemon::drop_unreadable_playlist(&mut config.playlist);
             // The daemon follows the playlist from here; this tells whether
             // there is anything to show, and what the lock screen shows.
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs();
-            if let Some((file, _)) = config.playlist.at(now) {
-                config.wallpapers.default = Some(file.into());
-            }
+            config.wallpapers = config.showing();
             if config.wallpapers.files().next().is_none() {
                 if !standalone {
                     // Exit 0: the GNOME extension treats this as "nothing to show".
@@ -630,11 +626,8 @@ fn main() -> Result<()> {
                 if config.lock_screen.unwrap_or(true)
                     && let (Some(size), Some(file)) = (size, file)
                 {
-                    std::thread::spawn(move || {
-                        if let Err(e) = lockscreen::update(&file, style, size) {
-                            eprintln!("asciiwall: lock screen image not updated: {e:#}");
-                        }
-                    });
+                    let playlist = config.playlist.clone();
+                    std::thread::spawn(move || lockscreen::follow(file, &playlist, style, size));
                 }
                 asciiwall_daemon::Mode::Windows(monitors)
             };
@@ -753,10 +746,7 @@ fn playlist(action: PlaylistAction) -> Result<()> {
                 "in order"
             };
             println!("every {minutes} min, {order}:");
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs();
-            let on = list.at(now).map(|(f, _)| f.to_path_buf());
+            let on = list.at(config::unix_now()).map(|(f, _)| f.to_path_buf());
             for (i, f) in list.files.iter().enumerate() {
                 let mark = if on.as_deref() == Some(f) { "*" } else { " " };
                 println!("{mark} {}. {}", i + 1, f.display());

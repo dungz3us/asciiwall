@@ -430,11 +430,45 @@ impl Config {
         std::fs::rename(&tmp, &path)?;
         Ok(())
     }
+
+    /// What the screens show now: the playlist's current file stands in for
+    /// `wallpaper`.
+    pub fn showing(&self) -> Wallpapers {
+        self.showing_at(unix_now())
+    }
+
+    pub fn showing_at(&self, unix: u64) -> Wallpapers {
+        let mut w = self.wallpapers.clone();
+        if let Some((file, _)) = self.playlist.at(unix) {
+            w.default = Some(file.to_path_buf());
+        }
+        w
+    }
+}
+
+/// Seconds since 1970, the clock [`Playlist::at`] runs on.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_playlist_stands_in_for_the_wallpaper() {
+        let mut c = Config::default();
+        c.wallpapers.set(None, Some("a.asc".into()));
+        c.wallpapers.set(Some("DP-2"), Some("own.asc".into()));
+        assert_eq!(c.showing_at(0), c.wallpapers);
+        c.playlist.files = vec!["x.asc".into(), "y.asc".into()];
+        c.playlist.every = Some(1.0);
+        let w = c.showing_at(60);
+        assert_eq!(w.on(Some("DP-1")), Some(Path::new("y.asc")));
+        assert_eq!(w.on(Some("DP-2")), Some(Path::new("own.asc")));
+    }
 
     #[test]
     fn roundtrip() {

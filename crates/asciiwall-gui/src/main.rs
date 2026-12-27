@@ -18,7 +18,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use asciiwall_config::{self as config, Config, PauseConfig, Style, StyleConfig, Wallpapers};
+use asciiwall_config::{
+    self as config, Config, PauseConfig, Playlist, Style, StyleConfig, Wallpapers,
+};
 use asciiwall_daemon::Screen;
 use asciiwall_daemon::offscreen::Offscreen;
 use eframe::egui::{self, Key, Ui};
@@ -215,8 +217,15 @@ struct App {
     selected: Option<usize>,
     /// Bring the selected thumbnail into view.
     reveal_selected: bool,
-    /// What the screens show, marked in the library.
+    /// What the config sets: `wallpaper` and its exceptions.
+    configured: Wallpapers,
+    /// Files that take turns as `wallpaper`.
+    playlist: Playlist,
+    /// What the screens show now (the playlist's file in place of
+    /// `wallpaper`), marked in the library.
     wallpapers: Wallpapers,
+    /// When the playlist moves on (seconds since 1970).
+    switch_at: Option<u64>,
     /// The connected screens; empty when the desktop does not tell.
     screens: Vec<Screen>,
     /// The id of the screen to set wallpapers on; `None` = all of them.
@@ -243,7 +252,10 @@ impl App {
             extra: Vec::new(),
             selected: None,
             reveal_selected: true,
-            wallpapers: config.wallpapers,
+            configured: config.wallpapers,
+            playlist: config.playlist,
+            wallpapers: Wallpapers::default(),
+            switch_at: None,
             screens: asciiwall_daemon::screens().unwrap_or_default(),
             target: None,
             style: config.style,
@@ -257,6 +269,7 @@ impl App {
             toast: None,
             focused: true,
         };
+        app.update_showing();
         let shown = app.wallpapers.files().next().map(PathBuf::from);
         app.rescan(shown);
         app
@@ -282,7 +295,8 @@ impl App {
     fn rescan(&mut self, select: Option<PathBuf>) {
         let keep = select.or_else(|| self.selected_entry().map(|e| e.path.clone()));
         let shown = self.wallpapers.files().map(PathBuf::from);
-        let extra = self.extra.iter().cloned().chain(shown);
+        let listed = self.playlist.files.iter().cloned();
+        let extra = self.extra.iter().cloned().chain(shown).chain(listed);
         self.entries = library::scan(std::mem::take(&mut self.entries), extra);
         self.selected = keep
             .and_then(|k| self.entries.iter().position(|e| e.path == k))
@@ -295,7 +309,9 @@ impl App {
         if self.save_at.is_none()
             && let Ok(config) = Config::load()
         {
-            self.wallpapers = config.wallpapers;
+            self.configured = config.wallpapers;
+            self.playlist = config.playlist;
+            self.update_showing();
             self.style = config.style;
             self.pause = config.pause;
             self.lock_screen = config.lock_screen;
@@ -308,6 +324,38 @@ impl App {
             self.target = None; // unplugged
         }
         self.rescan(None);
+    }
+
+    /// Works out what the screens show now, and when that changes.
+    fn update_showing(&mut self) {
+        let config = Config {
+            wallpapers: self.configured.clone(),
+            playlist: self.playlist.clone(),
+            ..Default::default()
+        };
+        let now = config::unix_now();
+        self.wallpapers = config.showing_at(now);
+        self.switch_at = self.playlist.at(now).map(|(_, next)| next);
+    }
+
+    /// Puts `file` into the playlist, or takes it out.
+    fn toggle_playlist(&mut self, file: PathBuf) {
+        let name = file.file_stem().map(|n| n.to_string_lossy().into_owned());
+        let name = name.unwrap_or_default();
+        if let Some(i) = self.playlist.files.iter().position(|f| *f == file) {
+            self.playlist.files.remove(i);
+            self.info(format!("{name} left the playlist"));
+        } else {
+            self.playlist.files.push(file);
+            let n = self.playlist.files.len();
+            self.info(if n == 1 {
+                format!("{name} is in the playlist; add more to take turns")
+            } else {
+                format!("{name} joined the playlist ({n} wallpapers)")
+            });
+        }
+        self.update_showing();
+        self.mark_dirty();
     }
 
     fn target_screen(&self) -> Option<&Screen> {
@@ -355,6 +403,7 @@ impl App {
             config.style = self.style;
             config.pause = self.pause;
             config.lock_screen = self.lock_screen;
+            config.playlist = self.playlist.clone();
             config.save()
         })();
         if let Err(e) = result {
@@ -373,10 +422,15 @@ impl App {
         })();
         match result {
             Ok(wallpapers) => {
-                self.wallpapers = wallpapers;
+                self.configured = wallpapers;
+                self.update_showing();
                 let name = path.as_deref().and_then(Path::file_stem);
                 let name = name.map(|n| n.to_string_lossy());
                 let screen = self.target_screen().map(|s| &s.name);
+                if screen.is_none() && !self.playlist.is_empty() {
+                    return self
+                        .info("Saved, but the playlist picks the wallpaper until you clear it");
+                }
                 self.info(match (name, screen) {
                     (Some(n), None) => format!("{n} is now your wallpaper"),
                     (Some(n), Some(screen)) => format!("{n} is now on {screen}"),
@@ -474,6 +528,9 @@ impl App {
         }
         if self.toast.as_ref().is_some_and(|t| now >= t.until) {
             self.toast = None;
+        }
+        if self.switch_at.is_some_and(|t| config::unix_now() >= t) {
+            self.update_showing();
         }
         match self.picking.as_ref().map(|rx| rx.try_recv()) {
             None | Some(Err(mpsc::TryRecvError::Empty)) => {}
@@ -587,6 +644,9 @@ impl App {
         }
         if self.job.is_some() {
             soon(Duration::from_millis(100));
+        }
+        if let Some(t) = self.switch_at {
+            soon(Duration::from_secs(t.saturating_sub(config::unix_now())));
         }
         if let Some(d) = wake {
             ctx.request_repaint_after(d);
@@ -708,7 +768,7 @@ mod tests {
                 // scrolling, so the robot can click every row.
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(1240.0, 1100.0),
+                    egui::vec2(1240.0, 1500.0),
                 )),
                 time: Some(self.time),
                 events,
@@ -859,6 +919,29 @@ mod tests {
         robot.click("Reset all", 1);
         robot.app.save_now();
         assert!(Config::load().unwrap().style.is_empty());
+
+        // A playlist: two files take turns, the first one shows now.
+        let playlist = || Config::load().unwrap().playlist;
+        robot.click("three", 1);
+        robot.click("Add to playlist", 1);
+        robot.click("two", 1);
+        robot.click("Add to playlist", 1);
+        robot.click("Shuffle", 1);
+        robot.app.save_now();
+        let list = playlist();
+        assert_eq!(list.files, [file("three"), file("two")]);
+        assert_eq!(list.shuffle, Some(true));
+        let now = config::unix_now();
+        let on = list.at(now).unwrap().0.to_path_buf();
+        assert_eq!(robot.app.wallpapers.default, Some(on));
+        assert!(robot.shows("Change every"));
+        robot.click("Remove from playlist", 1);
+        robot.app.save_now();
+        assert_eq!(playlist().files, [file("three")]);
+        robot.click("Clear", 1);
+        robot.app.save_now();
+        assert!(playlist().is_empty());
+        assert_eq!(robot.app.wallpapers.default, Some(file("two")));
 
         // Changes made elsewhere show up; missing files are reported.
         std::fs::remove_file(file("one")).unwrap();

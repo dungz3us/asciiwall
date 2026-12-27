@@ -158,15 +158,21 @@ pub struct Options {
     pub playlist: Playlist,
 }
 
-/// Runs until the windows are closed (preview) or the process is killed.
-pub fn run(mut opts: Options) -> Result<()> {
-    opts.playlist.files.retain(|f| match Reader::open(f) {
+/// Drops (with a warning) playlist files that cannot be played. Callers that
+/// work out what the playlist shows must do this first, to agree with `run`.
+pub fn drop_unreadable_playlist(list: &mut Playlist) {
+    list.files.retain(|f| match Reader::open(f) {
         Ok(_) => true,
         Err(e) => {
             eprintln!("asciiwall: skipping {} in the playlist: {e:#}", f.display());
             false
         }
     });
+}
+
+/// Runs until the windows are closed (preview) or the process is killed.
+pub fn run(mut opts: Options) -> Result<()> {
+    drop_unreadable_playlist(&mut opts.playlist);
     drop_unreadable(&mut opts.wallpapers)?;
     match opts.mode {
         #[cfg(target_os = "linux")]

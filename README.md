@@ -112,7 +112,8 @@ asciiwall playlist clear                   # back to the wallpaper from `asciiwa
 While the playlist has files, they take turns on every screen that has no
 wallpaper of its own (`--screen`). The old picture dissolves cell by cell and
 the new one appears the same way. The order follows the clock, so restarting
-or logging in again carries on where it was.
+or logging in again carries on where it was. On GNOME the lock screen picture
+follows along. The desktop app and the terminal UI edit the playlist too.
 
 ### Desktop app and terminal UI
 
@@ -123,11 +124,14 @@ auto-pause on the right (saved as you go). To add a video or picture, click
 preview is drawn by the wallpaper renderer itself, so it shows the effects
 too; hover it to try the mouse glow. With more than one screen, a small map
 of them sits next to the button: click a screen to set a wallpaper only there
-(the preview takes its shape), click it again for all of them.
+(the preview takes its shape), click it again for all of them. "Add to
+playlist" under Playlist puts the selected wallpaper in turns (numbered in the
+library), with how often they change and whether to shuffle.
 
 `asciiwall-tui` does the same in a terminal: browse your wallpapers with a
 live preview, set one with Enter, tune the style with the arrow keys, and
-press `c` to convert a new video or image. It always sets all screens.
+press `c` to convert a new video or image, `p` to put the selected one in the
+playlist or take it out. It always sets all screens.
 
 ### Style
 

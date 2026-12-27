@@ -314,8 +314,10 @@ struct App {
     pause: PauseConfig,
     field: usize,
     focus: Focus,
-    /// The wallpapers on any screen, to mark them in the list.
+    /// The wallpapers on any screen now, to mark them in the list.
     current: Vec<PathBuf>,
+    /// The files that take turns, numbered in the list.
+    playlist: Vec<PathBuf>,
     /// Text being typed for "convert", when the prompt is open.
     input: Option<String>,
     job: Option<Job>,
@@ -334,7 +336,8 @@ impl App {
             pause: config.pause,
             field: 0,
             focus: Focus::Files,
-            current: config.wallpapers.files().map(PathBuf::from).collect(),
+            current: config.showing().files().map(PathBuf::from).collect(),
+            playlist: config.playlist.files,
             input: None,
             job: None,
             save_at: None,
@@ -355,7 +358,7 @@ impl App {
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("asc")))
             .collect();
-        for cur in &self.current {
+        for cur in self.current.iter().chain(&self.playlist) {
             if cur.exists() && !paths.contains(cur) {
                 paths.push(cur.clone());
             }
@@ -490,6 +493,12 @@ impl App {
                 }
             }
             KeyCode::Char('u') => self.set_wallpaper(None),
+            KeyCode::Char('p') => {
+                if let Some(e) = self.list.selected().and_then(|i| self.entries.get(i)) {
+                    let path = e.path.clone();
+                    self.toggle_playlist(path);
+                }
+            }
             KeyCode::Char('r') => {
                 self.rescan(None);
                 self.info("list refreshed");
@@ -573,21 +582,63 @@ impl App {
     }
 
     fn set_wallpaper(&mut self, path: Option<PathBuf>) {
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<Config> {
             let mut config = Config::load()?;
             let file = path.as_ref().map(|p| p.canonicalize()).transpose()?;
             config.wallpapers.set(None, file);
-            config.save()
+            config.save()?;
+            Ok(config)
         })();
-        match (result, path) {
-            (Err(e), _) => self.error(format!("{e:#}")),
-            (Ok(()), Some(p)) => {
-                self.current = p.canonicalize().into_iter().collect();
-                self.info("wallpaper set; the desktop updates in a moment");
+        match result {
+            Err(e) => self.error(format!("{e:#}")),
+            Ok(config) => {
+                self.current = config.showing().files().map(PathBuf::from).collect();
+                self.info(match path {
+                    _ if !config.playlist.is_empty() => {
+                        "saved, but the playlist picks the wallpaper until it is empty"
+                    }
+                    Some(_) => "wallpaper set; the desktop updates in a moment",
+                    None => "wallpaper removed",
+                });
             }
-            (Ok(()), None) => {
-                self.current.clear();
-                self.info("wallpaper removed");
+        }
+    }
+
+    /// Puts `path` into the playlist, or takes it out.
+    fn toggle_playlist(&mut self, path: PathBuf) {
+        let result = (|| -> Result<(Config, bool)> {
+            let mut config = Config::load()?;
+            let file = path.canonicalize()?;
+            let files = &mut config.playlist.files;
+            let added = match files.iter().position(|f| *f == file) {
+                Some(i) => {
+                    files.remove(i);
+                    false
+                }
+                None => {
+                    files.push(file);
+                    true
+                }
+            };
+            config.save()?;
+            Ok((config, added))
+        })();
+        match result {
+            Err(e) => self.error(format!("{e:#}")),
+            Ok((config, added)) => {
+                self.current = config.showing().files().map(PathBuf::from).collect();
+                self.playlist = config.playlist.files;
+                let n = self.playlist.len();
+                let minutes = config
+                    .playlist
+                    .every
+                    .unwrap_or(asciiwall_config::Playlist::DEFAULT_MINUTES);
+                self.info(match (added, n) {
+                    (true, 1) => "added to the playlist; add another to take turns".into(),
+                    (true, n) => format!("added: {n} wallpapers take turns every {minutes} min"),
+                    (false, 0) => "removed; the playlist is empty".into(),
+                    (false, n) => format!("removed: {n} left in the playlist"),
+                });
             }
         }
     }
@@ -670,6 +721,10 @@ impl App {
                 } else {
                     Span::raw("  ")
                 };
+                let number = match self.playlist.iter().position(|p| *p == e.path) {
+                    Some(i) => Span::styled(format!("{} ", i + 1), Style::new().fg(Color::Cyan)),
+                    None => Span::raw(""),
+                };
                 let name = if e.header.is_some() {
                     Span::raw(e.name.clone())
                 } else {
@@ -678,7 +733,7 @@ impl App {
                         Style::new().fg(Color::Red),
                     )
                 };
-                ListItem::new(Line::from(vec![mark, name]))
+                ListItem::new(Line::from(vec![mark, number, name]))
             })
             .collect();
         let empty = items.is_empty();
@@ -823,7 +878,7 @@ impl App {
         } else {
             let help = match self.focus {
                 Focus::Files => {
-                    " ↑↓ choose · Enter set wallpaper · u unset · c convert · r refresh · Tab style · q quit"
+                    " ↑↓ choose · Enter set wallpaper · u unset · p playlist · c convert · r refresh · Tab style · q quit"
                 }
                 Focus::Style if self.field >= FIELDS.len() => {
                     " ↑↓ setting · ←→/Space toggle · d default · Tab files · q quit"
