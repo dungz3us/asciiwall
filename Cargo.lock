@@ -212,6 +212,7 @@ dependencies = [
  "asciiwall-core",
  "block2 0.6.2",
  "fontdue",
+ "libc",
  "naga 31.0.1",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

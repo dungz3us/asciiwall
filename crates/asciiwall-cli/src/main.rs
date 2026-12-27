@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use asciiwall_convert::Options;
-use asciiwall_core::{DEFAULT_CHARSET, Header, Reader};
+use asciiwall_core::{Header, Reader};
 use clap::builder::BoolishValueParser;
 use clap::{Args, Parser, Subcommand};
 
@@ -117,6 +117,11 @@ enum Command {
     },
     /// Show information about an .asc file
     Info { file: PathBuf },
+    /// Wallpapers that take turns on every screen (without one of its own)
+    Playlist {
+        #[command(subcommand)]
+        action: Option<PlaylistAction>,
+    },
     /// Run the wallpaper renderer. Without --monitor it draws on every output
     /// itself: on macOS (`install` makes launchd run it), and on Sway,
     /// Hyprland, KDE Plasma, ... (start it from your compositor's autostart)
@@ -172,7 +177,34 @@ enum GnomeAction {
     },
 }
 
-#[derive(Args)]
+#[derive(Subcommand)]
+enum PlaylistAction {
+    /// Show the playlist
+    Show,
+    /// Add images, videos or .asc files (converting them first)
+    Add {
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Width in characters when converting
+        #[arg(short, long, default_value_t = 200)]
+        cols: u16,
+        #[command(flatten)]
+        convert: ConvertArgs,
+    },
+    /// Remove a file, by its number in the list or its name
+    Remove { file: String },
+    /// Remove every file: the wallpaper set with `asciiwall set` shows again
+    Clear,
+    /// How many minutes each wallpaper stays
+    Every { minutes: f64 },
+    /// Play the files in random order: on or off
+    Shuffle {
+        #[arg(value_parser = BoolishValueParser::new())]
+        on: bool,
+    },
+}
+
+#[derive(Args, Clone)]
 struct ConvertArgs {
     /// Height in characters [default: from the source aspect ratio]
     #[arg(short, long)]
@@ -182,8 +214,9 @@ struct ConvertArgs {
     fps: Option<f64>,
     #[arg(long, default_value_t = 30.0)]
     max_fps: f64,
-    /// Glyphs from darkest to brightest
-    #[arg(long, default_value = DEFAULT_CHARSET)]
+    /// Glyphs from darkest to brightest, or a named set: classic, detailed,
+    /// blocks, dots, binary
+    #[arg(long, default_value = "classic")]
     charset: String,
     /// Bright glyphs for dark pixels (light backgrounds)
     #[arg(long)]
@@ -236,11 +269,22 @@ struct StyleArgs {
     /// Effect: glow around the mouse, radius in cells (0 = off)
     #[arg(long, value_parser = parse_radius)]
     mouse: Option<f32>,
+    /// Effect: columns of letters fall like rain (0-1)
+    #[arg(long, value_parser = parse_fraction)]
+    rain: Option<f32>,
+    /// Effect: the picture pulses with the sound playing (0-1; Linux, needs
+    /// pw-record or parec)
+    #[arg(long, value_parser = parse_fraction)]
+    audio: Option<f32>,
+    /// A clock in big letters, as a fraction of the screen height (0 = off,
+    /// e.g. 0.25)
+    #[arg(long, value_parser = parse_clock)]
+    clock: Option<f32>,
     /// Turn every effect off
-    #[arg(long, conflicts_with_all = ["flicker", "ripple", "glitch", "reveal", "mouse"])]
+    #[arg(long, conflicts_with_all = ["flicker", "ripple", "glitch", "reveal", "mouse", "rain", "audio"])]
     no_effects: bool,
     /// The original look: black background, regular letters, no effects
-    #[arg(long, conflicts_with_all = ["background", "fade", "bold_above", "no_bold", "flicker", "ripple", "glitch", "reveal", "mouse", "no_effects"])]
+    #[arg(long, conflicts_with_all = ["background", "fade", "bold_above", "no_bold", "flicker", "ripple", "glitch", "reveal", "mouse", "rain", "audio", "clock", "no_effects"])]
     plain: bool,
 }
 
@@ -264,6 +308,9 @@ impl StyleArgs {
             glitch: off(pick(self.glitch, c.glitch)),
             reveal: off(pick(self.reveal, c.reveal)),
             mouse: off(pick(self.mouse, c.mouse)),
+            rain: off(pick(self.rain, c.rain)),
+            audio: off(pick(self.audio, c.audio)),
+            clock: pick(self.clock, c.clock),
         }
     }
 
@@ -286,6 +333,17 @@ fn parse_seconds(s: &str) -> Result<f32, String> {
         Ok(v)
     } else {
         Err("must be between 0 and 600 seconds".into())
+    }
+}
+
+fn parse_clock(s: &str) -> Result<f32, String> {
+    let v: f32 = s
+        .parse()
+        .map_err(|_| "expected a fraction of the screen height")?;
+    if (0.0..=0.8).contains(&v) {
+        Ok(v)
+    } else {
+        Err("must be between 0 (off) and 0.8".into())
     }
 }
 
@@ -314,7 +372,7 @@ impl ConvertArgs {
             rows: self.rows,
             fps: self.fps,
             max_fps: self.max_fps,
-            charset: self.charset,
+            charset: asciiwall_core::charset(&self.charset).into(),
             cell_aspect: self.cell_aspect,
             color_bits: self.color_bits,
             invert: self.invert,
@@ -442,25 +500,17 @@ fn main() -> Result<()> {
             let screen = screen
                 .map(|s| Pick::find(&s, &config.wallpapers))
                 .transpose()?;
-            let file = if is_asc(&input) {
-                input
-                    .canonicalize()
-                    .with_context(|| format!("{} not found", input.display()))?
-            } else {
-                let dir = config::data_dir()?;
-                std::fs::create_dir_all(&dir)?;
-                let name = input.file_stem().context("input has no file name")?;
-                let output = dir.join(name).with_extension("asc");
-                convert_file(&input, &output, &convert.options(cols))?;
-                output
-            };
-            Reader::open(&file)?;
+            let file = to_asc(&input, &convert.options(cols))?;
             let id = screen.as_ref().map(|s| s.id.as_str());
             config.wallpapers.set(id, Some(file.clone()));
             config.save()?;
-            match screen {
+            match &screen {
                 Some(s) => println!("wallpaper of {} set to {}", s.name, file.display()),
                 None => println!("wallpaper set to {}", file.display()),
+            }
+            if screen.is_none() && !config.playlist.is_empty() {
+                println!("note: the playlist still decides what every screen shows;");
+                println!("      `asciiwall playlist clear` stops it");
             }
         }
         Command::Unset { screen } => {
@@ -516,8 +566,10 @@ fn main() -> Result<()> {
                 style: style.resolve()?,
                 watch: None,
                 pause: Pause::NEVER,
+                playlist: Default::default(),
             })?;
         }
+        Command::Playlist { action } => playlist(action.unwrap_or(PlaylistAction::Show))?,
         Command::Snapshot {
             file,
             output,
@@ -529,6 +581,7 @@ fn main() -> Result<()> {
             let live = asciiwall_daemon::Live {
                 time: at,
                 mouse: pointer,
+                ..Default::default()
             };
             let rgba = asciiwall_daemon::snapshot(&file, w, h, style.resolve()?, live)?;
             let png = output
@@ -547,6 +600,15 @@ fn main() -> Result<()> {
             let mut config = Config::load()?;
             if let Some(file) = file {
                 config.wallpapers = Wallpapers::everywhere(file);
+                config.playlist = Default::default();
+            }
+            // The daemon follows the playlist from here; this tells whether
+            // there is anything to show, and what the lock screen shows.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            if let Some((file, _)) = config.playlist.at(now) {
+                config.wallpapers.default = Some(file.into());
             }
             if config.wallpapers.files().next().is_none() {
                 if !standalone {
@@ -583,6 +645,7 @@ fn main() -> Result<()> {
                 style,
                 watch: standalone.then(config::config_path).transpose()?,
                 pause: config.pause.resolve(),
+                playlist: config.playlist,
             })?;
         }
         Command::Install => install::install()?,
@@ -656,6 +719,97 @@ fn convert_file(input: &Path, output: &Path, opts: &Options) -> Result<Header> {
     Ok(header)
 }
 
+/// `input` as an .asc file: itself, or converted into the data directory.
+fn to_asc(input: &Path, options: &Options) -> Result<PathBuf> {
+    let file = if is_asc(input) {
+        input
+            .canonicalize()
+            .with_context(|| format!("{} not found", input.display()))?
+    } else {
+        let dir = config::data_dir()?;
+        std::fs::create_dir_all(&dir)?;
+        let name = input.file_stem().context("input has no file name")?;
+        let output = dir.join(name).with_extension("asc");
+        convert_file(input, &output, options)?;
+        output
+    };
+    Reader::open(&file)?;
+    Ok(file)
+}
+
+fn playlist(action: PlaylistAction) -> Result<()> {
+    let mut config = Config::load()?;
+    let list = &mut config.playlist;
+    match action {
+        PlaylistAction::Show => {
+            if list.is_empty() {
+                println!("the playlist is empty (add files with `asciiwall playlist add`)");
+                return Ok(());
+            }
+            let minutes = list.every.unwrap_or(config::Playlist::DEFAULT_MINUTES);
+            let order = if list.shuffle.unwrap_or(false) {
+                "random order"
+            } else {
+                "in order"
+            };
+            println!("every {minutes} min, {order}:");
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            let on = list.at(now).map(|(f, _)| f.to_path_buf());
+            for (i, f) in list.files.iter().enumerate() {
+                let mark = if on.as_deref() == Some(f) { "*" } else { " " };
+                println!("{mark} {}. {}", i + 1, f.display());
+            }
+            return Ok(());
+        }
+        PlaylistAction::Add {
+            inputs,
+            cols,
+            convert,
+        } => {
+            for input in inputs {
+                let file = to_asc(&input, &convert.clone().options(cols))?;
+                if list.files.contains(&file) {
+                    println!("already in the playlist: {}", file.display());
+                } else {
+                    println!("added {}", file.display());
+                    list.files.push(file);
+                }
+            }
+        }
+        PlaylistAction::Remove { file } => {
+            let index = match file.parse::<usize>() {
+                Ok(n) if (1..=list.files.len()).contains(&n) => Some(n - 1),
+                _ => list.files.iter().position(|f| {
+                    f.as_os_str() == file.as_str()
+                        || f.file_stem().is_some_and(|s| s == file.as_str())
+                        || f.file_name().is_some_and(|s| s == file.as_str())
+                }),
+            };
+            let index = index.with_context(|| format!("{file} is not in the playlist"))?;
+            println!("removed {}", list.files.remove(index).display());
+        }
+        PlaylistAction::Clear => {
+            list.files.clear();
+            println!("playlist cleared");
+        }
+        PlaylistAction::Every { minutes } => {
+            anyhow::ensure!(
+                minutes.is_finite() && minutes >= 0.2,
+                "give at least 0.2 minutes"
+            );
+            list.every = Some(minutes);
+            println!("each wallpaper stays {minutes} min");
+        }
+        PlaylistAction::Shuffle { on } => {
+            list.shuffle = Some(on);
+            println!("shuffle {}", if on { "on" } else { "off" });
+        }
+    }
+    config.save()
+}
+
 fn print_style(s: Style) {
     let off = |v: f32, unit: &str| {
         if v > 0.0 {
@@ -676,6 +830,9 @@ fn print_style(s: Style) {
     println!("glitch:     {}", off(s.glitch, ""));
     println!("reveal:     {}", off(s.reveal, " s"));
     println!("mouse:      {}", off(s.mouse, " cells"));
+    println!("rain:       {}", off(s.rain, ""));
+    println!("audio:      {}", off(s.audio, ""));
+    println!("clock:      {}", off(s.clock, " of the height"));
 }
 
 fn print_info(file: &Path) -> Result<()> {

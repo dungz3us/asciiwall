@@ -40,16 +40,28 @@ impl Layout {
 }
 
 /// What changes from one draw to the next.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Live {
     /// Seconds since the wallpaper started (drives the effects).
     pub time: f32,
     /// Pointer position in physical pixels, when it is over this output.
     pub mouse: Option<(f32, f32)>,
+    /// How much of the picture shows, 0-1: below 1 while changing wallpapers.
+    pub shown: f32,
 }
 
-/// Byte offset of the [`Live`] block in the uniform buffer.
-const LIVE_OFFSET: u64 = 64;
+impl Default for Live {
+    fn default() -> Self {
+        Live {
+            time: 0.0,
+            mouse: None,
+            shown: 1.0,
+        }
+    }
+}
+
+/// Byte offset of the [`Live`] block (`live` and `live2`) in the uniform buffer.
+const LIVE_OFFSET: u64 = 80;
 
 pub struct Gpu {
     pub device: wgpu::Device,
@@ -234,7 +246,16 @@ impl Gpu {
         live: Live,
     ) {
         let (mx, my) = live.mouse.unwrap_or((0.0, 0.0));
-        let block = [live.time, mx, my, live.mouse.map_or(0.0, |_| 1.0)];
+        let block = [
+            live.time,
+            mx,
+            my,
+            live.mouse.map_or(0.0, |_| 1.0),
+            crate::audio::level(),
+            live.shown.clamp(0.0, 1.0),
+            crate::clock::minutes(),
+            0.0,
+        ];
         let bytes: Vec<u8> = block.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.queue.write_buffer(&view.uniform, LIVE_OFFSET, &bytes);
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -382,7 +403,7 @@ impl View {
             grid.glyphs.len() as i32,
         ];
         let s = gpu.style.clamped();
-        let floats: [f32; 12] = [
+        let floats: [f32; 20] = [
             s.background,
             s.fade,
             s.bold_above,
@@ -391,7 +412,16 @@ impl View {
             s.ripple,
             s.glitch,
             s.reveal,
-            0.0, // live block, written by `Gpu::draw`
+            s.rain,
+            s.audio,
+            s.clock,
+            0.0,
+            // live and live2, written by `Gpu::draw`
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
             0.0,
             0.0,
             0.0,
@@ -401,7 +431,7 @@ impl View {
             .flat_map(|v| v.to_le_bytes())
             .chain(floats.iter().flat_map(|v| v.to_le_bytes()))
             .collect();
-        debug_assert_eq!(bytes.len() as u64, LIVE_OFFSET + 16);
+        debug_assert_eq!(bytes.len() as u64, LIVE_OFFSET + 32);
         let uniform = gpu
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {

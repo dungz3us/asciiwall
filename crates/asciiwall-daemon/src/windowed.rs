@@ -16,7 +16,7 @@ use winit::window::{Window, WindowId};
 
 #[cfg(target_os = "macos")]
 use crate::macos::Desktop;
-use crate::scene::Scenes;
+use crate::scene::{FADE_FRAME, Fade, Rotation, Scenes};
 use crate::{Gpu, Live, Mode, Options, TITLE_PREFIX, View};
 
 /// Sent to the event loop from outside of it.
@@ -26,10 +26,15 @@ enum Wake {
     /// The pointer moved somewhere on the desktop.
     #[cfg(target_os = "macos")]
     Pointer,
+    /// Sound started playing (the `audio` style).
+    Sound,
 }
 
-pub fn run(opts: Options) -> Result<()> {
+pub fn run(mut opts: Options) -> Result<()> {
     let scenes = Scenes::new(opts.fps, opts.style);
+    let playlist = std::mem::take(&mut opts.playlist);
+    let rotation = (!playlist.is_empty() && !matches!(opts.mode, Mode::Preview))
+        .then(|| Rotation::new(playlist, &mut opts.wallpapers));
     let mut builder = EventLoop::<Wake>::with_user_event();
     #[cfg(target_os = "macos")]
     if matches!(opts.mode, Mode::Desktop) {
@@ -43,6 +48,12 @@ pub fn run(opts: Options) -> Result<()> {
     let event_loop = builder
         .build()
         .map_err(|e| anyhow::anyhow!("cannot connect to the display server: {e}"))?;
+    if opts.style.audio > 0.0 {
+        let proxy = event_loop.create_proxy();
+        crate::audio::listen(move || {
+            let _ = proxy.send_event(Wake::Sound);
+        });
+    }
     #[cfg(target_os = "macos")]
     let (mut desktop, mut pointer_watch) = (None, None);
     if !matches!(opts.mode, Mode::Preview) {
@@ -65,6 +76,7 @@ pub fn run(opts: Options) -> Result<()> {
     let mut app = App {
         opts,
         scenes,
+        rotation,
         started: false,
         gpu: None,
         windows: Vec::new(),
@@ -87,11 +99,14 @@ struct Win {
     view: View,
     /// Pointer position in physical pixels, while it is over this window.
     mouse: Option<(f32, f32)>,
+    /// Set while changing to another file.
+    fade: Option<Fade>,
 }
 
 struct App {
     opts: Options,
     scenes: Scenes,
+    rotation: Option<Rotation>,
     started: bool,
     gpu: Option<Gpu>,
     windows: Vec<Win>,
@@ -183,6 +198,7 @@ impl App {
                 config,
                 view,
                 mouse: None,
+                fade: None,
             });
         }
         self.gpu = Some(gpu);
@@ -226,9 +242,11 @@ impl App {
         let Some(scene) = self.scenes.get(&win.file) else {
             return;
         };
+        let now = Instant::now();
         let live = Live {
-            time: scene.player.time(Instant::now()),
+            time: scene.player.time(now),
             mouse: win.mouse,
+            shown: win.fade.as_ref().map_or(1.0, |f| f.shown(now)),
         };
         let window = win.window.clone();
         if !crate::present(gpu, &win.surface, &win.config, &win.view, live, || {
@@ -283,9 +301,50 @@ impl App {
         desktop.update_covered(self.windows.iter().map(|w| &*w.window))
     }
 
+    /// Follows the playlist: starts changing the windows that show the
+    /// default wallpaper, and moves the changes along.
+    fn rotate(&mut self, now: Instant) -> Result<()> {
+        if let Some((new, Some(old))) = self.rotation.as_mut().and_then(|r| r.check(now)) {
+            for w in self.windows.iter_mut().filter(|w| w.file == old) {
+                w.fade = Some(Fade::new(new.clone(), now));
+            }
+            self.opts.wallpapers.default = Some(new);
+        }
+        let Some(gpu) = self.gpu.as_ref() else {
+            return Ok(());
+        };
+        let mut swapped = false;
+        for win in &mut self.windows {
+            let Some(fade) = &mut win.fade else { continue };
+            let to = fade.swap(now);
+            if fade.done(now) {
+                win.fade = None;
+            }
+            if let Some(to) = to {
+                win.file = to;
+                swapped = true;
+                let scene = self.scenes.open(gpu, &win.file)?;
+                win.view = View::new(gpu, &scene.grid, win.config.width, win.config.height);
+            }
+            win.window.request_redraw();
+        }
+        if swapped {
+            let windows = &self.windows;
+            self.scenes.retain(|f| windows.iter().any(|w| w.file == f));
+        }
+        Ok(())
+    }
+
     /// When the event loop has to run next, if nothing happens before.
     fn wake_at(&self, now: Instant) -> Option<Instant> {
-        let due = self.scenes.next_due(now);
+        let mut due = self.scenes.next_due(now);
+        due = due
+            .into_iter()
+            .chain(self.rotation.as_ref().and_then(Rotation::due))
+            .min();
+        if self.windows.iter().any(|w| w.fade.is_some()) {
+            due = due.into_iter().chain([now + FADE_FRAME]).min();
+        }
         #[cfg(target_os = "macos")]
         if let Some(check) = self.desktop.as_ref().map(Desktop::next_check) {
             return Some(due.map_or(check, |d| d.min(check)));
@@ -327,6 +386,8 @@ impl ApplicationHandler<Wake> for App {
                     self.fail(_el, e);
                 }
             }
+            // `about_to_wait` runs next and asks for the frames.
+            Wake::Sound => {}
         }
     }
 
@@ -394,6 +455,9 @@ impl ApplicationHandler<Wake> for App {
             if let Err(e) = self.scenes.advance(gpu, now, redraw) {
                 return self.fail(el, e);
             }
+        }
+        if let Err(e) = self.rotate(now) {
+            return self.fail(el, e);
         }
         #[cfg(target_os = "macos")]
         if let Err(e) = self.check_desktop(Some(now)) {

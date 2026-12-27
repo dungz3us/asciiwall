@@ -14,6 +14,8 @@
 //!   on every output itself and restarts when the config file changes.
 
 pub mod atlas;
+mod audio;
+mod clock;
 #[cfg(target_os = "linux")]
 mod layer;
 #[cfg(target_os = "macos")]
@@ -32,7 +34,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use asciiwall_core::Reader;
 
-pub use asciiwall_config::{Pause, Style, Wallpapers};
+pub use asciiwall_config::{Pause, Playlist, Style, Wallpapers};
 pub use render::{Gpu, Grid, Layout, Live, View};
 
 /// GPU setups to try, in order.
@@ -152,10 +154,19 @@ pub struct Options {
     pub watch: Option<PathBuf>,
     /// When to stop animating by itself.
     pub pause: Pause,
+    /// Files the default wallpaper takes turns with (not in the preview).
+    pub playlist: Playlist,
 }
 
 /// Runs until the windows are closed (preview) or the process is killed.
 pub fn run(mut opts: Options) -> Result<()> {
+    opts.playlist.files.retain(|f| match Reader::open(f) {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("asciiwall: skipping {} in the playlist: {e:#}", f.display());
+            false
+        }
+    });
     drop_unreadable(&mut opts.wallpapers)?;
     match opts.mode {
         #[cfg(target_os = "linux")]

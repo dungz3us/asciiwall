@@ -98,6 +98,22 @@ asciiwall set clip.mp4                   # the same on all screens again
 A screen keeps its wallpaper when it is unplugged and comes back. Screens
 that show the same file share one decoder.
 
+### A playlist
+
+```sh
+asciiwall playlist add a.mp4 b.jpg c.asc   # converts what needs it
+asciiwall playlist every 15                # minutes each one stays (default 30)
+asciiwall playlist shuffle on              # random order, never the same twice in a row
+asciiwall playlist                         # the list; * marks the one on now
+asciiwall playlist remove 2                # by number or name
+asciiwall playlist clear                   # back to the wallpaper from `asciiwall set`
+```
+
+While the playlist has files, they take turns on every screen that has no
+wallpaper of its own (`--screen`). The old picture dissolves cell by cell and
+the new one appears the same way. The order follows the clock, so restarting
+or logging in again carries on where it was.
+
 ### Desktop app and terminal UI
 
 `asciiwall-gui` is a desktop app: pick a wallpaper from the library strip
@@ -134,9 +150,16 @@ asciiwall style --ripple 0.2       # waves run out from the center
 asciiwall style --glitch 0.3       # rows jump sideways now and then
 asciiwall style --reveal 3         # type the picture in over 3 s at start
 asciiwall style --mouse 10         # letters glow and scramble around the pointer
+asciiwall style --rain 0.8         # columns of letters fall; the picture shows in their trails
+asciiwall style --audio 0.7        # the picture pulses with the sound playing (Linux)
+asciiwall style --clock 0.25       # a clock in big letters, a quarter of the screen high
 ```
 
-Flicker, ripple and glitch redraw continuously, even on a still image (about
+`--audio` listens to what the computer plays through `pw-record` (PipeWire)
+or `parec` (PulseAudio); it redraws only while there is sound. The clock
+redraws once a minute (`--clock 0` hides it).
+
+Flicker, ripple, glitch and rain redraw continuously, even on a still image (about
 30 fps), so they cost more than a plain still. The mouse effect only sees the
 pointer where the wallpaper is not covered: on GNOME with desktop icons
 enabled, the icons window sits on top and takes the pointer. On macOS the
@@ -182,8 +205,10 @@ asciiwall info clip.asc
 ```
 
 `convert` needs `ffmpeg` and `ffprobe` on your `PATH`. Useful options:
-`--cols/--rows`, `--fps`, `--charset " .:-=+*#%@"`, `--invert`,
-`--color-bits` (fewer bits, smaller file).
+`--cols/--rows`, `--fps`, `--charset`, `--invert`, `--color-bits` (fewer
+bits, smaller file). `--charset` takes the glyphs from darkest to brightest
+(`" .:-=+*#%@"`) or a named set: `classic` (the default), `detailed` (70
+glyphs), `blocks` (`░▒▓█`), `dots` (`·•●`) or `binary` (`10`).
 
 Dark videos, and those in one strong color, are brightened while converting,
 judged from a few frames across the whole clip; ones that are bright enough
@@ -222,7 +247,7 @@ converted by older versions have to be converted again to benefit.
 1. ~~Converter + terminal player~~
 2. ~~Wallpaper on Linux: GNOME (via a small Shell extension), wlroots/KDE (layer-shell)~~
 3. ~~GPU renderer + effects (flicker, ripple, typing reveal, glitch, mouse interaction)~~
-4. ~~Auto-pause (covered by windows, battery)~~, audio
+4. ~~Auto-pause (covered by windows, battery), audio~~
 5. ~~macOS~~, then Windows
 6. ~~Optional front-ends, shipped as separate builds: TUI, GUI~~
 

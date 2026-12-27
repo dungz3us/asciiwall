@@ -30,6 +30,14 @@ pub struct Style {
     pub reveal: f32,
     /// Radius, in cells, of the glow that follows the mouse (0 = off).
     pub mouse: f32,
+    /// Columns of letters falling like rain (0-1).
+    pub rain: f32,
+    /// How strongly the picture pulses with the sound playing (0-1; Linux,
+    /// needs PipeWire's `pw-record` or PulseAudio's `parec`).
+    pub audio: f32,
+    /// A clock drawn in big letters, as a fraction of the screen height
+    /// (0 = off).
+    pub clock: f32,
 }
 
 impl Default for Style {
@@ -54,6 +62,9 @@ impl Style {
         glitch: 0.0,
         reveal: 0.0,
         mouse: 0.0,
+        rain: 0.0,
+        audio: 0.0,
+        clock: 0.0,
     };
 
     /// Every field forced into its valid range.
@@ -67,12 +78,15 @@ impl Style {
             glitch: self.glitch.clamp(0.0, 1.0),
             reveal: self.reveal.max(0.0),
             mouse: self.mouse.max(0.0),
+            rain: self.rain.clamp(0.0, 1.0),
+            audio: self.audio.clamp(0.0, 1.0),
+            clock: self.clock.clamp(0.0, 0.8),
         }
     }
 
     /// Effects that change every frame, even on a still image.
     pub fn animates(&self) -> bool {
-        self.flicker > 0.0 || self.ripple > 0.0 || self.glitch > 0.0
+        self.flicker > 0.0 || self.ripple > 0.0 || self.glitch > 0.0 || self.rain > 0.0
     }
 }
 
@@ -149,6 +163,87 @@ pub struct Config {
     /// which the lock screen shows. Unset = on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock_screen: Option<bool>,
+    /// Files that take turns as the wallpaper of every screen without one of
+    /// its own.
+    #[serde(default, skip_serializing_if = "Playlist::is_default")]
+    pub playlist: Playlist,
+}
+
+/// The `[playlist]` table.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Playlist {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<PathBuf>,
+    /// Minutes each file stays on; unset = [`Playlist::DEFAULT_MINUTES`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub every: Option<f64>,
+    /// Random order instead of the listed one. Unset = off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shuffle: Option<bool>,
+}
+
+impl Playlist {
+    pub const DEFAULT_MINUTES: f64 = 30.0;
+
+    fn is_default(&self) -> bool {
+        *self == Playlist::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Seconds each file stays on (at least 10).
+    pub fn period(&self) -> u64 {
+        let minutes = self.every.unwrap_or(Self::DEFAULT_MINUTES);
+        ((minutes * 60.0) as u64).max(10)
+    }
+
+    /// The file on at `unix` (seconds since 1970) and the time the next one
+    /// starts. The order follows the clock, so every process (and a restart)
+    /// agrees on it.
+    pub fn at(&self, unix: u64) -> Option<(&Path, u64)> {
+        let n = self.files.len() as u64;
+        if n == 0 {
+            return None;
+        }
+        let period = self.period();
+        let slot = unix / period;
+        let index = if self.shuffle.unwrap_or(false) {
+            // Every file once per round, each round in its own order.
+            let round = slot / n;
+            let order = shuffled(n, round);
+            let i = (slot % n) as usize;
+            // No file twice in a row where two rounds meet.
+            if n > 1 && round > 0 && order[0] == shuffled(n, round - 1)[n as usize - 1] {
+                order[[1, 0].get(i).copied().unwrap_or(i)]
+            } else {
+                order[i]
+            }
+        } else {
+            slot % n
+        };
+        Some((&self.files[index as usize], (slot + 1) * period))
+    }
+}
+
+/// 0..n in an order picked by `seed` (Fisher-Yates).
+fn shuffled(n: u64, seed: u64) -> Vec<u64> {
+    let mut order: Vec<u64> = (0..n).collect();
+    for i in (1..order.len()).rev() {
+        let j =
+            (mix(seed.wrapping_mul(1_000_003).wrapping_add(i as u64)) % (i as u64 + 1)) as usize;
+        order.swap(i, j);
+    }
+    order
+}
+
+/// splitmix64: a well-spread hash of a counter.
+fn mix(v: u64) -> u64 {
+    let mut z = v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 /// When the wallpaper stops animating (it keeps showing its current frame).
@@ -218,6 +313,12 @@ pub struct StyleConfig {
     pub reveal: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mouse: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rain: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock: Option<f32>,
 }
 
 impl StyleConfig {
@@ -236,6 +337,9 @@ impl StyleConfig {
             glitch: self.glitch.unwrap_or(d.glitch),
             reveal: self.reveal.unwrap_or(d.reveal),
             mouse: self.mouse.unwrap_or(d.mouse),
+            rain: self.rain.unwrap_or(d.rain),
+            audio: self.audio.unwrap_or(d.audio),
+            clock: self.clock.unwrap_or(d.clock),
         }
         .clamped()
     }
@@ -251,6 +355,9 @@ impl StyleConfig {
             glitch: Some(s.glitch),
             reveal: Some(s.reveal),
             mouse: Some(s.mouse),
+            rain: Some(s.rain),
+            audio: Some(s.audio),
+            clock: Some(s.clock),
         }
     }
 }
@@ -366,6 +473,7 @@ mod tests {
                 ..Default::default()
             },
             lock_screen: Some(true),
+            playlist: Playlist::default(),
         };
         let text = toml::to_string_pretty(&c).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
@@ -383,6 +491,35 @@ mod tests {
         // Only one screen has a wallpaper.
         w.set(Some("DP-1"), Some(a.into()));
         assert_eq!((w.on(Some("DP-1")), w.on(Some("DP-2"))), (Some(a), None));
+    }
+
+    #[test]
+    fn playlist_follows_the_clock() {
+        let c: Config =
+            toml::from_str("[playlist]\nfiles = [\"/a\", \"/b\", \"/c\"]\nevery = 1\n").unwrap();
+        let p = &c.playlist;
+        assert_eq!(p.period(), 60);
+        assert_eq!(p.at(0), Some((Path::new("/a"), 60)));
+        assert_eq!(p.at(59), Some((Path::new("/a"), 60)));
+        assert_eq!(p.at(60), Some((Path::new("/b"), 120)));
+        assert_eq!(p.at(185).unwrap().0, Path::new("/a"), "wraps around");
+        assert!(toml::to_string_pretty(&c).unwrap().contains("[playlist]"));
+        assert_eq!(Playlist::default().at(5), None);
+
+        let shuffled = Playlist {
+            shuffle: Some(true),
+            ..p.clone()
+        };
+        let order: Vec<_> = (0..300).map(|i| shuffled.at(i * 60).unwrap().0).collect();
+        assert!(
+            order.windows(2).all(|w| w[0] != w[1]),
+            "no repeats in a row"
+        );
+        assert!(p.files.iter().all(|f| order.contains(&f.as_path())));
+        assert_ne!(
+            order[..3],
+            [Path::new("/a"), Path::new("/b"), Path::new("/c")]
+        );
     }
 
     #[test]

@@ -89,6 +89,7 @@ impl Offscreen {
         let live = Live {
             time: self.player.time(now),
             mouse,
+            ..Default::default()
         };
         if self
             .target

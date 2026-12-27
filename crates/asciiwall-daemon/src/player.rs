@@ -27,6 +27,8 @@ pub struct Player {
     ticks: u64,
     /// Set while paused: both clocks stand still from this moment.
     paused_at: Option<Instant>,
+    /// With the clock style on: when the minute it shows ends.
+    clock_due: Option<Instant>,
 }
 
 impl Player {
@@ -46,6 +48,7 @@ impl Player {
             born: now,
             ticks: 0,
             paused_at: None,
+            clock_due: None,
         })
     }
 
@@ -59,6 +62,19 @@ impl Player {
 
     pub fn set_style(&mut self, style: Style) {
         self.style = style.clamped();
+        self.clock_due = None;
+        self.update_clock(Instant::now());
+    }
+
+    /// Schedules the next clock redraw, if the clock is on.
+    fn update_clock(&mut self, now: Instant) {
+        self.clock_due = if self.style.clock <= 0.0 {
+            None
+        } else if self.clock_due.is_some_and(|due| now < due) {
+            self.clock_due
+        } else {
+            Some(crate::clock::next_minute(now))
+        };
     }
 
     /// Restarts the effects clock (replays the reveal); the video carries on.
@@ -79,6 +95,7 @@ impl Player {
         if self.paused() {
             self.paused_at = Some(now);
         }
+        self.update_clock(now);
         Ok(self.reader.frame())
     }
 
@@ -108,7 +125,9 @@ impl Player {
     /// Whether effects still need redraws on a still image.
     fn effects_running(&self, now: Instant) -> bool {
         let reveal = Duration::from_secs_f32(self.style.reveal) + self.effect_time;
-        self.style.animates() || now.duration_since(self.born) < reveal
+        self.style.animates()
+            || now.duration_since(self.born) < reveal
+            || (self.style.audio > 0.0 && crate::audio::active())
     }
 
     /// When the next redraw is due, or `None` to sleep until an event.
@@ -117,10 +136,11 @@ impl Player {
             None
         } else if self.is_video() {
             Some(self.start + self.frame_time.mul_f64((self.shown + 1) as f64))
-        } else if self.effects_running(now) {
-            Some(self.born + self.effect_time.mul_f64((self.ticks + 1) as f64))
         } else {
-            None
+            let effects = self
+                .effects_running(now)
+                .then(|| self.born + self.effect_time.mul_f64((self.ticks + 1) as f64));
+            effects.into_iter().chain(self.clock_due).min()
         }
     }
 
@@ -130,6 +150,7 @@ impl Player {
         if self.paused() {
             return Ok(None);
         }
+        self.update_clock(now);
         if !self.is_video() {
             self.ticks = (now.duration_since(self.born).as_secs_f64()
                 / self.effect_time.as_secs_f64()) as u64;

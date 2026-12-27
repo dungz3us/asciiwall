@@ -82,7 +82,7 @@ struct Field {
     value: fn(&Style) -> f32,
 }
 
-const FIELDS: [Field; 8] = [
+const FIELDS: [Field; 11] = [
     Field {
         name: "Background",
         help: "Fill behind each letter, as a fraction of its color (0 = black)",
@@ -154,6 +154,33 @@ const FIELDS: [Field; 8] = [
         unit: " cells",
         get: |c| &mut c.mouse,
         value: |s| s.mouse,
+    },
+    Field {
+        name: "Rain",
+        help: "Columns of letters fall like rain",
+        range: 0.0..=1.0,
+        step: 0.05,
+        unit: "",
+        get: |c| &mut c.rain,
+        value: |s| s.rain,
+    },
+    Field {
+        name: "Sound",
+        help: "The picture pulses with the sound playing (on the desktop; needs PipeWire or PulseAudio)",
+        range: 0.0..=1.0,
+        step: 0.05,
+        unit: "",
+        get: |c| &mut c.audio,
+        value: |s| s.audio,
+    },
+    Field {
+        name: "Clock",
+        help: "A clock in big letters, as a fraction of the screen height",
+        range: 0.0..=0.8,
+        step: 0.05,
+        unit: "",
+        get: |c| &mut c.clock,
+        value: |s| s.clock,
     },
 ];
 const BOLD_FIELD: usize = 2;
@@ -677,9 +704,11 @@ mod tests {
             // Slow enough that two clicks in a row are not a double click.
             self.time += 0.2;
             let input = egui::RawInput {
+                // Tall enough that the whole settings panel shows without
+                // scrolling, so the robot can click every row.
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(1240.0, 800.0),
+                    egui::vec2(1240.0, 1100.0),
                 )),
                 time: Some(self.time),
                 events,

@@ -49,7 +49,7 @@ use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 
 use crate::restart::{Watch, restart};
-use crate::scene::Scenes;
+use crate::scene::{FADE_FRAME, Fade, Rotation, Scenes};
 use crate::{Gpu, Live, Options, Screen, View, Wallpapers};
 
 const LAYER_SHELL: &str = "zwlr_layer_shell_v1";
@@ -166,6 +166,18 @@ pub fn run(opts: Options) -> Result<()> {
         .insert(event_loop.handle())
         .map_err(|e| anyhow!("watching the Wayland connection: {e}"))?;
 
+    if opts.style.audio > 0.0 {
+        // Waking the loop is enough: the scenes then ask for frames.
+        let (sound_tx, sound_rx) = channel::channel::<()>();
+        crate::audio::listen(move || {
+            let _ = sound_tx.send(());
+        });
+        event_loop
+            .handle()
+            .insert_source(sound_rx, |_, _, _: &mut State| {})
+            .map_err(|e| anyhow!("watching the sound level: {e}"))?;
+    }
+
     let (pause_tx, pause_rx) = channel::channel::<bool>();
     let pause = crate::pause::watch(opts.pause, move |paused| {
         let _ = pause_tx.send(paused);
@@ -182,12 +194,16 @@ pub fn run(opts: Options) -> Result<()> {
         })
         .map_err(|e| anyhow!("watching for pause changes: {e}"))?;
 
+    let mut wallpapers = opts.wallpapers;
+    let rotation =
+        (!opts.playlist.is_empty()).then(|| Rotation::new(opts.playlist, &mut wallpapers));
     let mut state = State {
         surfs: Vec::new(),
         gpu: None,
         instance: None,
         scenes: Scenes::new(opts.fps, opts.style),
-        wallpapers: opts.wallpapers,
+        wallpapers,
+        rotation,
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
         seats: SeatState::new(&globals, &qh),
@@ -215,7 +231,15 @@ pub fn run(opts: Options) -> Result<()> {
         if state.surfs.iter().any(|s| s.dirty && s.waiting.is_none()) {
             timeout = Some(timeout.map_or(RETRY, |t| t.min(RETRY)));
         }
-        if let Some(at) = state.covered_at() {
+        let mut wake_at = state.covered_at();
+        wake_at = wake_at
+            .into_iter()
+            .chain(state.rotation.as_ref().and_then(Rotation::due))
+            .min();
+        if state.surfs.iter().any(|s| s.fade.is_some()) {
+            wake_at = wake_at.into_iter().chain([now + FADE_FRAME]).min();
+        }
+        if let Some(at) = wake_at {
             let t = at.saturating_duration_since(now);
             timeout = Some(timeout.map_or(t, |old| old.min(t)));
         }
@@ -234,6 +258,7 @@ pub fn run(opts: Options) -> Result<()> {
                 }
             })?;
         }
+        state.rotate(Instant::now())?;
         state.draw_dirty();
         if state.covered_at().is_some_and(|at| Instant::now() >= at) {
             state.covered = true;
@@ -283,6 +308,8 @@ struct Surf {
     dirty: bool,
     /// When the last present was made, while its frame callback is pending.
     waiting: Option<Instant>,
+    /// Set while changing to another file.
+    fade: Option<Fade>,
 }
 
 struct Target {
@@ -331,6 +358,7 @@ struct State {
     instance: Option<wgpu::Instance>,
     scenes: Scenes,
     wallpapers: Wallpapers,
+    rotation: Option<Rotation>,
     registry: RegistryState,
     outputs: OutputState,
     seats: SeatState,
@@ -466,6 +494,7 @@ impl State {
             let live = Live {
                 time: scene.player.time(now),
                 mouse: s.mouse,
+                shown: s.fade.as_ref().map_or(1.0, |f| f.shown(now)),
             };
             let wl = s.layer.wl_surface();
             // Rides on the commit that presenting makes.
@@ -476,6 +505,42 @@ impl State {
                 s.waiting = Some(now);
             }
         }
+    }
+
+    /// Follows the playlist: starts changing the screens that show the
+    /// default wallpaper, and moves the changes along.
+    fn rotate(&mut self, now: Instant) -> Result<()> {
+        if let Some((new, Some(old))) = self.rotation.as_mut().and_then(|r| r.check(now)) {
+            for s in self.surfs.iter_mut().filter(|s| s.file == old) {
+                s.fade = Some(Fade::new(new.clone(), now));
+            }
+            self.wallpapers.default = Some(new);
+        }
+        let mut swapped = false;
+        for i in 0..self.surfs.len() {
+            let Some(fade) = &mut self.surfs[i].fade else {
+                continue;
+            };
+            let to = fade.swap(now);
+            if fade.done(now) {
+                self.surfs[i].fade = None;
+            }
+            self.surfs[i].dirty = true;
+            if let (Some(to), Some(gpu)) = (to, self.gpu.as_ref()) {
+                let s = &mut self.surfs[i];
+                s.file = to;
+                swapped = true;
+                if let Some(t) = &mut s.target {
+                    let scene = self.scenes.open(gpu, &s.file)?;
+                    t.view = View::new(gpu, &scene.grid, t.config.width, t.config.height);
+                }
+            }
+        }
+        if swapped {
+            let surfs = &self.surfs;
+            self.scenes.retain(|f| surfs.iter().any(|s| s.file == f));
+        }
+        Ok(())
     }
 
     /// When every drawn surface will have waited too long for its frame
@@ -622,6 +687,7 @@ impl OutputHandler for State {
             mouse: None,
             dirty: false,
             waiting: None,
+            fade: None,
         });
     }
 

@@ -18,6 +18,8 @@ fontdue = "0.9.5"
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.4.6"
+# localtime_r for the clock. Already in the dependency tree.
+libc = "0.2"
 
 [dev-dependencies]
 naga = { version = "31", features = ["wgsl-in"] }

@@ -15,6 +15,11 @@ const PREFIX: &str = "lockscreen-";
 /// Renders `file` as it looks a moment into playback (after any reveal) and
 /// makes it the GNOME background. Does nothing if that image is already set.
 pub fn update(file: &Path, style: Style, (width, height): (u32, u32)) -> Result<()> {
+    // A still clock would show the wrong time; the lock screen has its own.
+    let style = Style {
+        clock: 0.0,
+        ..style
+    };
     let dir = config::data_dir()?;
     let path = dir.join(format!(
         "{PREFIX}{:016x}.png",
@@ -24,7 +29,7 @@ pub fn update(file: &Path, style: Style, (width, height): (u32, u32)) -> Result<
         let at = style.reveal + 2.0;
         let live = asciiwall_daemon::Live {
             time: at,
-            mouse: None,
+            ..Default::default()
         };
         let rgba = asciiwall_daemon::snapshot(file, width, height, style, live)?;
         std::fs::create_dir_all(&dir)?;

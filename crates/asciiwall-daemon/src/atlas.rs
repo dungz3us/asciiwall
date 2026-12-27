@@ -117,6 +117,17 @@ mod tests {
     }
 
     #[test]
+    fn named_charsets_are_in_the_fonts() {
+        for font in load_fonts() {
+            for (name, glyphs) in asciiwall_core::CHARSETS {
+                for ch in glyphs.chars().filter(|c| *c != ' ') {
+                    assert_ne!(font.lookup_glyph_index(ch), 0, "{name}: {ch:?} missing");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wraps_into_rows() {
         let fonts = load_fonts();
         let glyphs: Vec<char> = "abcde".chars().collect();

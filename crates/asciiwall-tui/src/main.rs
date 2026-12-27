@@ -46,7 +46,7 @@ struct Field {
     unit: &'static str,
 }
 
-const FIELDS: [Field; 8] = [
+const FIELDS: [Field; 11] = [
     Field {
         name: "background",
         min: 0.0,
@@ -103,6 +103,27 @@ const FIELDS: [Field; 8] = [
         step: 2.0,
         unit: "cells",
     },
+    Field {
+        name: "rain",
+        min: 0.0,
+        max: 1.0,
+        step: 0.1,
+        unit: "",
+    },
+    Field {
+        name: "audio",
+        min: 0.0,
+        max: 1.0,
+        step: 0.1,
+        unit: "",
+    },
+    Field {
+        name: "clock",
+        min: 0.0,
+        max: 0.8,
+        step: 0.05,
+        unit: "",
+    },
 ];
 const BOLD_FIELD: usize = 2;
 
@@ -127,7 +148,10 @@ fn slot(c: &mut StyleConfig, i: usize) -> &mut Option<f32> {
         4 => &mut c.ripple,
         5 => &mut c.glitch,
         6 => &mut c.reveal,
-        _ => &mut c.mouse,
+        7 => &mut c.mouse,
+        8 => &mut c.rain,
+        9 => &mut c.audio,
+        _ => &mut c.clock,
     }
 }
 
@@ -141,6 +165,9 @@ fn value(s: &WallStyle, i: usize) -> f32 {
         s.glitch,
         s.reveal,
         s.mouse,
+        s.rain,
+        s.audio,
+        s.clock,
     ][i]
 }
 
@@ -834,12 +861,13 @@ mod tests {
     fn fields_match_style_slots() {
         let mut c = StyleConfig::default();
         for i in 0..FIELDS.len() {
-            *slot(&mut c, i) = Some(0.1 * (i + 1) as f32);
+            // Small values: inside every field's valid range.
+            *slot(&mut c, i) = Some(0.05 * (i + 1) as f32);
         }
         let s = c.resolve();
         for i in 0..FIELDS.len() {
             assert!(
-                (value(&s, i) - 0.1 * (i + 1) as f32).abs() < 1e-6,
+                (value(&s, i) - 0.05 * (i + 1) as f32).abs() < 1e-6,
                 "field {i}"
             );
         }

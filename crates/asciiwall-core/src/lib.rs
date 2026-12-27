@@ -30,6 +30,27 @@ pub const VERSION: u16 = 1;
 pub const CELL_BYTES: usize = 4;
 pub const DEFAULT_CHARSET: &str = " .:-=+*#%@";
 
+/// Named charsets, darkest glyph first. Every glyph is in the renderer's
+/// bundled font (`asciiwall-daemon` tests that).
+pub const CHARSETS: &[(&str, &str)] = &[
+    ("classic", DEFAULT_CHARSET),
+    (
+        "detailed",
+        " .'`^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$",
+    ),
+    ("blocks", " ░▒▓█"),
+    ("dots", " ·•●"),
+    ("binary", " 10"),
+];
+
+/// A charset by name (see [`CHARSETS`]), or `spec` itself.
+pub fn charset(spec: &str) -> &str {
+    CHARSETS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(spec))
+        .map_or(spec, |(_, glyphs)| glyphs)
+}
+
 /// Offset of the `frames` field, patched by [`Writer::finish`].
 const FRAMES_OFFSET: u64 = 4 + 2 + 2 + 2 + 2 + 4 + 4;
 
