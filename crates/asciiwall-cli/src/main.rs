@@ -724,6 +724,8 @@ fn to_asc(input: &Path, options: &Options) -> Result<PathBuf> {
         let name = input.file_stem().context("input has no file name")?;
         let output = dir.join(name).with_extension("asc");
         convert_file(input, &output, options)?;
+        // Only the desktop app's "Convert again" misses it.
+        let _ = config::remember_source(&output, input);
         output
     };
     Reader::open(&file)?;

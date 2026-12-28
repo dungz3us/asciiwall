@@ -675,6 +675,8 @@ impl App {
                 asciiwall_convert::convert(&input, &output, &opts, |n| {
                     counter.store(n, Ordering::Relaxed)
                 })?;
+                // Only the desktop app's "Convert again" misses it.
+                let _ = config::remember_source(&output, &input);
                 Ok(output)
             })();
             let _ = tx.send(result);

@@ -28,7 +28,8 @@ use eframe::egui::{self, Key, Ui};
 use ambient::Ambient;
 use library::Entry;
 
-/// Width of the grid for files converted here (same as `asciiwall set`).
+/// Width of the grid for files converted here, unless the config has another
+/// (same as `asciiwall set`).
 const CONVERT_COLS: u16 = 200;
 /// Edits are saved this long after the last change, so dragging a slider
 /// does not restart the wallpaper on every step.
@@ -192,6 +193,8 @@ const EFFECTS: usize = 3;
 /// A conversion running on a background thread.
 struct Job {
     name: String,
+    /// It replaces a file of the library.
+    again: bool,
     frames: Arc<AtomicU32>,
     done: mpsc::Receiver<Result<PathBuf>>,
 }
@@ -201,6 +204,14 @@ struct Preview {
     renderer: Offscreen,
     texture: Option<egui::TextureHandle>,
     ambient: Ambient,
+}
+
+/// The open file dialog.
+struct Picking {
+    /// The library file to convert again from the answer; `None` = add it.
+    again: Option<PathBuf>,
+    /// `None` arrives when the dialog is cancelled.
+    answer: mpsc::Receiver<Option<PathBuf>>,
 }
 
 /// A short message over the preview.
@@ -236,8 +247,9 @@ struct App {
     preview: Option<Preview>,
     /// The file the preview could not open, and why.
     preview_failed: Option<(PathBuf, String)>,
-    /// The open file dialog; `None` arrives when it is cancelled.
-    picking: Option<mpsc::Receiver<Option<PathBuf>>>,
+    /// Width in characters of new conversions; unset = [`CONVERT_COLS`].
+    cols: Option<u16>,
+    picking: Option<Picking>,
     job: Option<Job>,
     save_at: Option<Instant>,
     toast: Option<Toast>,
@@ -261,6 +273,7 @@ impl App {
             style: config.style,
             pause: config.pause,
             lock_screen: config.lock_screen,
+            cols: config.cols,
             preview: None,
             preview_failed: None,
             picking: None,
@@ -315,6 +328,7 @@ impl App {
             self.style = config.style;
             self.pause = config.pause;
             self.lock_screen = config.lock_screen;
+            self.cols = config.cols;
             if let Some(p) = self.preview.as_mut() {
                 p.renderer.set_style(self.style.resolve());
             }
@@ -403,6 +417,7 @@ impl App {
             config.style = self.style;
             config.pause = self.pause;
             config.lock_screen = self.lock_screen;
+            config.cols = self.cols;
             config.playlist = self.playlist.clone();
             config.save()
         })();
@@ -442,7 +457,25 @@ impl App {
         }
     }
 
-    fn start_convert(&mut self, input: PathBuf) {
+    /// Width in characters of new conversions.
+    fn cols(&self) -> u16 {
+        self.cols.unwrap_or(CONVERT_COLS).clamp(10, 1000)
+    }
+
+    /// Converts the selected file again, for another letter size. Asks for
+    /// the original when it is not known or gone.
+    fn convert_again(&mut self, ctx: &egui::Context) {
+        let Some(asc) = self.selected_entry().map(|e| e.path.clone()) else {
+            return;
+        };
+        match config::source_of(&asc) {
+            Some(input) => self.start_convert(input, Some(asc)),
+            None => self.pick_file(ctx, Some(asc)),
+        }
+    }
+
+    /// Converts `input` into the library, or over its file `again`.
+    fn start_convert(&mut self, input: PathBuf, again: Option<PathBuf>) {
         if self.job.is_some() {
             self.error("Another file is still being converted");
             return;
@@ -458,31 +491,51 @@ impl App {
         let frames = Arc::new(AtomicU32::new(0));
         let (tx, done) = mpsc::channel();
         let counter = frames.clone();
+        let mut opts = asciiwall_convert::Options {
+            cols: self.cols(),
+            ..Default::default()
+        };
+        let old = self
+            .entries
+            .iter()
+            .find(|e| Some(&e.path) == again.as_ref());
+        if let Some(h) = old.and_then(|e| e.header.as_ref()) {
+            opts.charset = h.charset.clone();
+        }
+        let replaces = again.is_some();
         std::thread::spawn(move || {
             let result = (|| -> Result<PathBuf> {
-                let dir = config::data_dir()?;
-                std::fs::create_dir_all(&dir)?;
-                let stem = input.file_stem().context("input has no file name")?;
-                let output = dir.join(stem).with_extension("asc");
-                let opts = asciiwall_convert::Options {
-                    cols: CONVERT_COLS,
-                    ..Default::default()
+                let output = match again {
+                    Some(asc) => asc,
+                    None => {
+                        let dir = config::data_dir()?;
+                        std::fs::create_dir_all(&dir)?;
+                        let stem = input.file_stem().context("input has no file name")?;
+                        dir.join(stem).with_extension("asc")
+                    }
                 };
                 asciiwall_convert::convert(&input, &output, &opts, |n| {
                     counter.store(n, Ordering::Relaxed)
                 })?;
+                // Without it "Convert again" just asks for the file.
+                let _ = config::remember_source(&output, &input);
                 Ok(output)
             })();
             let _ = tx.send(result);
         });
-        self.job = Some(Job { name, frames, done });
+        self.job = Some(Job {
+            name,
+            again: replaces,
+            frames,
+            done,
+        });
         self.toast = None;
     }
 
     /// Shows an `.asc` file; converts anything else.
     fn add(&mut self, path: PathBuf) {
         if !library::is_asc(&path) {
-            return self.start_convert(path);
+            return self.start_convert(path, None);
         }
         match path.canonicalize() {
             Ok(path) => {
@@ -494,8 +547,9 @@ impl App {
         }
     }
 
-    /// Opens the system's file dialog.
-    fn pick_file(&mut self, ctx: &egui::Context) {
+    /// Opens the system's file dialog, to add a file or to find the original
+    /// of the library file `again`.
+    fn pick_file(&mut self, ctx: &egui::Context, again: Option<PathBuf>) {
         if self.picking.is_some() {
             return;
         }
@@ -504,20 +558,24 @@ impl App {
             .iter()
             .flat_map(|e| [e.to_string(), e.to_uppercase()])
             .collect();
+        let stem = again.as_deref().and_then(Path::file_stem);
+        let title = stem.map_or("Add a wallpaper".into(), |n| {
+            format!("Find the original of {}", n.to_string_lossy())
+        });
         // Created here because macOS wants dialogs on the main thread;
         // waited for elsewhere to keep the window alive.
         let dialog = rfd::AsyncFileDialog::new()
-            .set_title("Add a wallpaper")
+            .set_title(title)
             .add_filter("Videos and pictures", &extensions)
             .pick_file();
-        let (tx, rx) = mpsc::channel();
+        let (tx, answer) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let file = pollster::block_on(dialog);
             let _ = tx.send(file.map(|f| f.path().to_path_buf()));
             ctx.request_repaint();
         });
-        self.picking = Some(rx);
+        self.picking = Some(Picking { again, answer });
     }
 
     /// Background work: the file dialog, conversions, pending saves.
@@ -532,23 +590,36 @@ impl App {
         if self.switch_at.is_some_and(|t| config::unix_now() >= t) {
             self.update_showing();
         }
-        match self.picking.as_ref().map(|rx| rx.try_recv()) {
+        match self.picking.as_ref().map(|p| p.answer.try_recv()) {
             None | Some(Err(mpsc::TryRecvError::Empty)) => {}
             Some(answer) => {
-                self.picking = None;
-                if let Ok(Some(path)) = answer {
-                    self.add(path);
+                let again = self.picking.take().and_then(|p| p.again);
+                match (answer, again) {
+                    (Ok(Some(input)), Some(asc)) => self.start_convert(input, Some(asc)),
+                    (Ok(Some(path)), None) => self.add(path),
+                    _ => {}
                 }
             }
         }
         let Some(job) = &self.job else { return };
         match job.done.try_recv() {
             Ok(Ok(path)) => {
-                let name = job.name.clone();
+                let (name, again) = (job.name.clone(), job.again);
                 self.job = None;
+                // The preview may still show what the file was before.
+                self.preview = None;
+                self.preview_failed = None;
+                if self.wallpapers.files().any(|f| f == path) {
+                    // Writing the config makes the desktop load the new file.
+                    self.save_at = Some(now);
+                }
                 self.rescan(Some(path));
                 self.reveal_selected = true;
-                self.info(format!("Added {name}"));
+                self.info(if again {
+                    format!("Converted {name} again")
+                } else {
+                    format!("Added {name}")
+                });
             }
             Ok(Err(e)) => {
                 self.job = None;
@@ -768,7 +839,7 @@ mod tests {
                 // scrolling, so the robot can click every row.
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(1240.0, 1500.0),
+                    egui::vec2(1240.0, 1700.0),
                 )),
                 time: Some(self.time),
                 events,
@@ -920,6 +991,20 @@ mod tests {
         robot.app.save_now();
         assert!(Config::load().unwrap().style.is_empty());
 
+        // The letter size is for new conversions; files of another size can be
+        // converted again.
+        assert!(robot.shows("Convert again"));
+        robot.click("Letter size", 1); // the middle of its slider
+        robot.app.save_now();
+        assert_eq!(Config::load().unwrap().cols, Some(240));
+        let original = root.join("two.mp4");
+        std::fs::write(&original, "").unwrap();
+        assert_eq!(config::source_of(&file("two")), None);
+        config::remember_source(&file("two"), &original).unwrap();
+        assert_eq!(config::source_of(&file("two")), Some(original.clone()));
+        std::fs::remove_file(&original).unwrap();
+        assert_eq!(config::source_of(&file("two")), None);
+
         // A playlist: two files take turns, the first one shows now.
         let playlist = || Config::load().unwrap().playlist;
         robot.click("three", 1);
@@ -964,6 +1049,7 @@ mod tests {
         let (tx, done) = mpsc::channel();
         robot.app.job = Some(Job {
             name: "clip.mp4".into(),
+            again: false,
             frames: Arc::new(AtomicU32::new(12)),
             done,
         });
@@ -974,6 +1060,50 @@ mod tests {
         robot.settle();
         assert!(robot.shows("Add a wallpaper"));
         assert_eq!(robot.selected(), "clip");
+
+        // Converting the wallpaper in use again makes the desktop reload it.
+        robot.app.set_wallpaper(Some(file("clip")));
+        let config_file = config::config_path().unwrap();
+        std::fs::remove_file(&config_file).unwrap();
+        let (tx, done) = mpsc::channel();
+        robot.app.job = Some(Job {
+            name: "clip.mp4".into(),
+            again: true,
+            frames: Arc::new(AtomicU32::new(12)),
+            done,
+        });
+        robot.settle();
+        assert!(!robot.shows("Convert again"));
+        tx.send(Ok(file("clip"))).unwrap();
+        robot.settle();
+        assert!(config_file.exists());
+        // For real, from a remembered picture (240 is the size chosen above),
+        // where there is an ffmpeg: the macOS CI runner has none.
+        let ffmpeg = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output();
+        if ffmpeg.is_ok() {
+            let picture = root.join("picture.ppm");
+            let pixels = [200u8, 100, 50].repeat(64 * 36);
+            std::fs::write(&picture, [b"P6 64 36 255\n", &pixels[..]].concat()).unwrap();
+            config::remember_source(&file("clip"), &picture).unwrap();
+            robot.app.cols = Some(240);
+            robot.settle();
+            robot.click("Convert again", 1);
+            for _ in 0..200 {
+                if robot.app.job.is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                robot.settle();
+            }
+            let toast = robot.app.toast.as_ref().map(|t| t.text.clone());
+            let clip = robot.app.selected_entry().unwrap();
+            assert_eq!(clip.path, file("clip"));
+            assert_eq!(clip.header.as_ref().unwrap().cols, 240, "{toast:?}");
+            assert!(!robot.shows("Convert again"), "it has the size now");
+        }
+        robot.app.set_wallpaper(None);
 
         // Two screens: a portrait one gets a wallpaper of its own.
         assert!(!robot.shows("Tall"), "one screen needs no choice");

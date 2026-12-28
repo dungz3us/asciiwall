@@ -167,6 +167,10 @@ pub struct Config {
     /// its own.
     #[serde(default, skip_serializing_if = "Playlist::is_default")]
     pub playlist: Playlist,
+    /// Width in characters of what the desktop app converts: more = smaller
+    /// letters. Unset = 200.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
 }
 
 /// The `[playlist]` table.
@@ -402,6 +406,42 @@ pub fn data_dir() -> Result<PathBuf> {
     Ok(xdg("XDG_DATA_HOME", &[".local", "share"])?.join("asciiwall"))
 }
 
+/// Which picture or video each converted file was made from, so that it can
+/// be converted again. Kept out of the config: writing that restarts the
+/// wallpaper.
+fn sources_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join("sources.toml"))
+}
+
+fn sources() -> BTreeMap<String, PathBuf> {
+    sources_path()
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|text| toml::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Remembers that `asc` was converted from `input`.
+pub fn remember_source(asc: &Path, input: &Path) -> Result<()> {
+    let key = asc.canonicalize()?;
+    let key = key.to_str().context("the file name is not UTF-8")?;
+    let mut all = sources();
+    all.retain(|asc, _| Path::new(asc).exists());
+    all.insert(key.into(), input.canonicalize()?);
+    let path = sources_path()?;
+    std::fs::create_dir_all(data_dir()?)?;
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, toml::to_string_pretty(&all)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// What `asc` was converted from, if that is known and still there.
+pub fn source_of(asc: &Path) -> Option<PathBuf> {
+    let key = asc.canonicalize().ok()?;
+    sources().remove(key.to_str()?).filter(|p| p.is_file())
+}
+
 pub fn gnome_extensions_dir() -> Result<PathBuf> {
     Ok(xdg("XDG_DATA_HOME", &[".local", "share"])?
         .join("gnome-shell")
@@ -508,11 +548,13 @@ mod tests {
             },
             lock_screen: Some(true),
             playlist: Playlist::default(),
+            cols: Some(320),
         };
         let text = toml::to_string_pretty(&c).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.wallpapers, w, "{text}");
         assert_eq!((back.fps, back.lock_screen), (Some(12.0), Some(true)));
+        assert_eq!(back.cols, Some(320));
         assert_eq!((back.style, back.pause), (c.style, c.pause));
 
         // The same as the default is no exception; "all" forgets them.

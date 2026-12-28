@@ -126,7 +126,10 @@ too; hover it to try the mouse glow. With more than one screen, a small map
 of them sits next to the button: click a screen to set a wallpaper only there
 (the preview takes its shape), click it again for all of them. "Add to
 playlist" under Playlist puts the selected wallpaper in turns (numbered in the
-library), with how often they change and whether to shuffle.
+library), with how often they change and whether to shuffle. "Letter size"
+applies to files you add from then on; "Convert again" remakes the selected
+wallpaper in that size from its original, and asks where that is if it does
+not know.
 
 `asciiwall-tui` does the same in a terminal: browse your wallpapers with a
 live preview, set one with Enter, tune the style with the arrow keys, and

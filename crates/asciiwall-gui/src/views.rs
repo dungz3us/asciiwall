@@ -32,6 +32,9 @@ const MARGIN: f32 = 24.0;
 const TITLE_BAR: f32 = if cfg!(target_os = "macos") { 28.0 } else { 8.0 };
 /// The stops of the playlist's "Change every" slider, in minutes.
 const EVERY: [f64; 10] = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 240.0, 1440.0];
+/// The stops of the "Letter size" slider, in characters across the picture:
+/// the fewer, the larger the letters.
+const COLS: [u16; 9] = [480, 400, 320, 280, 240, 200, 160, 130, 100];
 
 impl App {
     /// Everything left of the settings: title, preview, library.
@@ -255,7 +258,7 @@ impl App {
             .layout(Layout::top_down(Align::Center));
         ui.scope_builder(builder, |ui| {
             if widgets::button(ui, "Choose a file…", Kind::Primary).clicked() {
-                self.pick_file(&ui.ctx().clone());
+                self.pick_file(&ui.ctx().clone(), None);
             }
         });
     }
@@ -347,7 +350,7 @@ impl App {
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("Choose a video or picture. You can also drop one on the window, or copy its path and paste it here.");
         if r.clicked() {
-            self.pick_file(&ui.ctx().clone());
+            self.pick_file(&ui.ctx().clone(), None);
         }
     }
 
@@ -447,6 +450,9 @@ impl App {
         changed |= card(ui, |ui| self.sliders(ui, 0..EFFECTS));
 
         ui.add_space(22.0);
+        changed |= self.letter_settings(ui);
+
+        ui.add_space(22.0);
         section(ui, "Effects", |_| false);
         changed |= card(ui, |ui| self.sliders(ui, EFFECTS..FIELDS.len()));
 
@@ -495,6 +501,62 @@ impl App {
         if changed {
             self.mark_dirty();
         }
+    }
+
+    /// How large the letters of new conversions are, and converting the
+    /// selected file again. Returns whether the setting changed.
+    fn letter_settings(&mut self, ui: &mut Ui) -> bool {
+        section(ui, "Letters", |_| false);
+        let cols = self.cols();
+        let is = self
+            .selected_entry()
+            .and_then(|e| e.header.as_ref())
+            .map(|h| h.cols);
+        let (mut changed, mut again) = (false, false);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new("Letter size").selectable(false))
+                    .on_hover_text(
+                        "Smaller letters show more detail, but videos take more space and work",
+                    );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let text = egui::RichText::new(format!("{cols} across"));
+                    ui.add(egui::Label::new(text.color(theme::TEXT_DIM)).selectable(false));
+                });
+            });
+            let nearest = (0..COLS.len())
+                .min_by_key(|&i| COLS[i].abs_diff(cols))
+                .unwrap_or(0);
+            let mut stop = nearest as f32;
+            let last = (COLS.len() - 1) as f32;
+            if widgets::slider(ui, &mut stop, 0.0..=last, 1.0, "Letter size") {
+                self.cols = Some(COLS[stop as usize]);
+                changed = true;
+            }
+            ui.add_space(6.0);
+            let words = match is {
+                Some(is) if is != cols => {
+                    format!("For files you add. The selected wallpaper is {is} across.")
+                }
+                Some(_) => "For files you add. The selected wallpaper has this size.".into(),
+                None => "For files you add.".to_string(),
+            };
+            let text = egui::RichText::new(words).color(theme::TEXT_DIM);
+            ui.add(egui::Label::new(text).selectable(false));
+            if is.is_some_and(|is| is != cols) && self.job.is_none() {
+                ui.add_space(10.0);
+                again = widgets::button(ui, "Convert again", Kind::Secondary)
+                    .on_hover_text(
+                        "Make the selected wallpaper again, in this size, from its original \
+                         video or picture",
+                    )
+                    .clicked();
+            }
+        });
+        if again {
+            self.convert_again(&ui.ctx().clone());
+        }
+        changed
     }
 
     /// The files that take turns, how often, in what order. Returns whether
