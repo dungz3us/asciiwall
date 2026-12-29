@@ -167,8 +167,8 @@ pub struct Config {
     /// its own.
     #[serde(default, skip_serializing_if = "Playlist::is_default")]
     pub playlist: Playlist,
-    /// Width in characters of what the desktop app converts: more = smaller
-    /// letters. Unset = 200.
+    /// Width in characters of what the desktop app and the TUI convert: more
+    /// = smaller letters. Unset = 200.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cols: Option<u16>,
 }

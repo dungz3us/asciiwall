@@ -29,9 +29,6 @@ use eframe::egui::{self, Key, Ui};
 use ambient::Ambient;
 use library::Entry;
 
-/// Width of the grid for files converted here, unless the config has another
-/// (same as `asciiwall set`).
-const CONVERT_COLS: u16 = 200;
 /// Edits are saved this long after the last change, so dragging a slider
 /// does not restart the wallpaper on every step.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
@@ -266,7 +263,7 @@ struct App {
     preview: Option<Preview>,
     /// The file the preview could not open, and why.
     preview_failed: Option<(PathBuf, String)>,
-    /// Width in characters of new conversions; unset = [`CONVERT_COLS`].
+    /// Width in characters of new conversions; unset = the default.
     cols: Option<u16>,
     /// The size to show in the preview, after "Letter size" was moved.
     trying: Option<Size>,
@@ -486,7 +483,7 @@ impl App {
 
     /// Width in characters of new conversions.
     fn cols(&self) -> u16 {
-        self.cols.unwrap_or(CONVERT_COLS).clamp(10, 1000)
+        asciiwall_convert::wanted_cols(self.cols)
     }
 
     /// Converts the selected file again, for another letter size. Asks for
@@ -508,15 +505,7 @@ impl App {
         let Some(asc) = again else {
             return Options::default().resized(cols);
         };
-        if let Some(options) = sources::recall(asc).and_then(|s| s.options) {
-            return options.resized(cols);
-        }
-        let old = self.entries.iter().find(|e| e.path == asc);
-        let mut options = Options::default().resized(cols);
-        if let Some(h) = old.and_then(|e| e.header.as_ref()) {
-            options.charset = h.charset.clone();
-        }
-        options
+        sources::options_again(asc, cols)
     }
 
     /// Shows the selected file in the chosen letter size, if its original is

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use asciiwall_config as config;
+use asciiwall_core::Reader;
 use serde::{Deserialize, Serialize};
 
 use crate::Options;
@@ -74,6 +75,19 @@ pub fn remember(asc: &Path, input: &Path, options: &Options) -> Result<()> {
 pub fn recall(asc: &Path) -> Option<Source> {
     let key = asc.canonicalize().ok()?;
     load().remove(key.to_str()?)
+}
+
+/// How to convert `asc` again, `cols` characters wide: as it was made before,
+/// as far as that is known.
+pub fn options_again(asc: &Path, cols: u16) -> Options {
+    if let Some(options) = recall(asc).and_then(|s| s.options) {
+        return options.resized(cols);
+    }
+    let mut options = Options::default().resized(cols);
+    if let Ok(r) = Reader::open(asc) {
+        options.charset = r.header().charset.clone();
+    }
+    options
 }
 
 #[cfg(test)]

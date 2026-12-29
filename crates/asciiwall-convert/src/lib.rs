@@ -64,6 +64,24 @@ impl Default for Options {
     }
 }
 
+/// Letter sizes to choose from, as characters across the picture: the fewer,
+/// the larger the letters.
+pub const SIZES: [u16; 9] = [480, 400, 320, 280, 240, 200, 160, 130, 100];
+/// The one the front-ends start with.
+pub const DEFAULT_COLS: u16 = 200;
+
+/// The place in [`SIZES`] of what is closest to `cols`.
+pub fn nearest_size(cols: u16) -> usize {
+    (0..SIZES.len())
+        .min_by_key(|&i| SIZES[i].abs_diff(cols))
+        .unwrap_or(0)
+}
+
+/// Characters across for a new conversion, from the config's `cols`.
+pub fn wanted_cols(configured: Option<u16>) -> u16 {
+    configured.unwrap_or(DEFAULT_COLS).clamp(10, 1000)
+}
+
 impl Options {
     /// The same conversion, `cols` characters wide.
     pub fn resized(self, cols: u16) -> Self {
@@ -408,6 +426,14 @@ mod tests {
         assert_eq!((small.cols, small.rows), (100, Some(25)));
         assert_eq!(small.resized(200), opts);
         assert_eq!(Options::default().resized(300).rows, None);
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(SIZES[nearest_size(DEFAULT_COLS)], DEFAULT_COLS);
+        assert_eq!(SIZES[nearest_size(1000)], 480);
+        assert_eq!(SIZES[nearest_size(10)], 100);
+        assert_eq!((wanted_cols(None), wanted_cols(Some(0))), (200, 10));
     }
 
     #[test]

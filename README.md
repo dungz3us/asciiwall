@@ -135,7 +135,9 @@ the preview shows one frame in that size.
 `asciiwall-tui` does the same in a terminal: browse your wallpapers with a
 live preview, set one with Enter, tune the style with the arrow keys, and
 press `c` to convert a new video or image, `p` to put the selected one in the
-playlist or take it out. It always sets all screens.
+playlist or take it out. "letter size", the last row under Style, is for
+conversions; `a` converts the selected wallpaper again in that size. It always
+sets all screens.
 
 ### Style
 

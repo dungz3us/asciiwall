@@ -4,6 +4,7 @@
 use std::sync::atomic::Ordering;
 
 use asciiwall_config::{Style, StyleConfig};
+use asciiwall_convert::{SIZES, nearest_size};
 use asciiwall_daemon::Layout as Cells;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Stroke, StrokeKind, Ui, pos2,
@@ -35,10 +36,6 @@ const MARGIN: f32 = 24.0;
 const TITLE_BAR: f32 = if cfg!(target_os = "macos") { 28.0 } else { 8.0 };
 /// The stops of the playlist's "Change every" slider, in minutes.
 const EVERY: [f64; 10] = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 240.0, 1440.0];
-/// The stops of the "Letter size" slider, in characters across the picture:
-/// the fewer, the larger the letters.
-const COLS: [u16; 9] = [480, 400, 320, 280, 240, 200, 160, 130, 100];
-
 impl App {
     /// Everything left of the settings: title, preview, library.
     pub fn stage(&mut self, ui: &mut Ui) {
@@ -527,13 +524,10 @@ impl App {
                     ui.add(egui::Label::new(text.color(theme::TEXT_DIM)).selectable(false));
                 });
             });
-            let nearest = (0..COLS.len())
-                .min_by_key(|&i| COLS[i].abs_diff(cols))
-                .unwrap_or(0);
-            let mut stop = nearest as f32;
-            let last = (COLS.len() - 1) as f32;
+            let mut stop = nearest_size(cols) as f32;
+            let last = (SIZES.len() - 1) as f32;
             if widgets::slider(ui, &mut stop, 0.0..=last, 1.0, "Letter size") {
-                self.cols = Some(COLS[stop as usize]);
+                self.cols = Some(SIZES[stop as usize]);
                 changed = true;
             }
             ui.add_space(6.0);
