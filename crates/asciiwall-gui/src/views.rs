@@ -15,6 +15,9 @@ use crate::{App, BOLD_FIELD, EFFECTS, FIELDS, SETTINGS_WIDTH, theme};
 
 /// The preview is shaped like a typical monitor, or like the chosen screen.
 const PREVIEW_ASPECT: f32 = 16.0 / 9.0;
+/// What sizes are tried on when no screen is chosen: letters come in whole
+/// pixels, so the size of the preview itself would round them differently.
+const TRIAL_SCREEN: (u32, u32) = (1920, 1080);
 /// Smallest cells, in pixels, that still show their letter. A smaller preview
 /// is drawn larger and scaled down.
 const PREVIEW_CELL: u32 = 4;
@@ -535,6 +538,9 @@ impl App {
             }
             ui.add_space(6.0);
             let words = match is {
+                Some(_) if self.trying.is_some() => {
+                    "The preview shows one frame in this size.".to_string()
+                }
                 Some(is) if is != cols => {
                     format!("For files you add. The selected wallpaper is {is} across.")
                 }
@@ -555,6 +561,9 @@ impl App {
         });
         if again {
             self.convert_again(&ui.ctx().clone());
+        }
+        if changed {
+            self.try_size();
         }
         changed
     }
@@ -703,9 +712,11 @@ impl App {
         const RADIUS: CornerRadius = CornerRadius::same(14);
         let response = ui.allocate_rect(rect, Sense::hover());
         let size = rect.size();
-        let header = self.selected_entry().and_then(|e| e.header.as_ref());
-        let grid = header.map_or((1, 1), |h| (h.cols, h.rows));
-        let screen = self.target_screen().map(|s| (s.width, s.height));
+        let trial = self.trial_file().is_some();
+        let screen = self
+            .target_screen()
+            .map(|s| (s.width, s.height))
+            .or(trial.then_some(TRIAL_SCREEN));
         let Some(preview) = self.preview.as_mut() else {
             ui.painter().rect_filled(rect, RADIUS, theme::CARD);
             if let Some((_, e)) = &self.preview_failed {
@@ -720,6 +731,7 @@ impl App {
             return;
         };
 
+        let grid = preview.renderer.cells();
         let ppp = ui.ctx().pixels_per_point();
         let mut width = (ppp * size.x).min(PREVIEW_MAX_WIDTH);
         if let Some((w, h)) = screen {
@@ -779,6 +791,11 @@ impl App {
             Stroke::new(1.0, Color32::from_white_alpha(18)),
             StrokeKind::Inside,
         );
+
+        if trial {
+            let text = format!("Trying {} across", grid.0);
+            badge(ui, rect.right_top() + vec2(-12.0, 30.0), &text);
+        }
 
         // Something to replay: the reveal only plays at the start.
         if preview.renderer.style().reveal > 0.0 {

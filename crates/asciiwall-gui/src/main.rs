@@ -21,6 +21,7 @@ use anyhow::{Context as _, Result};
 use asciiwall_config::{
     self as config, Config, PauseConfig, Playlist, Style, StyleConfig, Wallpapers,
 };
+use asciiwall_convert::{Options, sources};
 use asciiwall_daemon::Screen;
 use asciiwall_daemon::offscreen::Offscreen;
 use eframe::egui::{self, Key, Ui};
@@ -206,6 +207,24 @@ struct Preview {
     ambient: Ambient,
 }
 
+/// A library file and the width in characters to try it in.
+type Size = (PathBuf, u16);
+
+/// One frame of a library file in another size, for the preview.
+struct Trial {
+    size: Size,
+    /// A temporary file, or `None` if it could not be made.
+    file: Option<PathBuf>,
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        if let Some(f) = &self.file {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
 /// The open file dialog.
 struct Picking {
     /// The library file to convert again from the answer; `None` = add it.
@@ -249,6 +268,11 @@ struct App {
     preview_failed: Option<(PathBuf, String)>,
     /// Width in characters of new conversions; unset = [`CONVERT_COLS`].
     cols: Option<u16>,
+    /// The size to show in the preview, after "Letter size" was moved.
+    trying: Option<Size>,
+    /// The newest finished trial; it may be of an earlier size.
+    trial: Option<Trial>,
+    trial_job: Option<mpsc::Receiver<Trial>>,
     picking: Option<Picking>,
     job: Option<Job>,
     save_at: Option<Instant>,
@@ -274,6 +298,9 @@ impl App {
             pause: config.pause,
             lock_screen: config.lock_screen,
             cols: config.cols,
+            trying: None,
+            trial: None,
+            trial_job: None,
             preview: None,
             preview_failed: None,
             picking: None,
@@ -468,10 +495,99 @@ impl App {
         let Some(asc) = self.selected_entry().map(|e| e.path.clone()) else {
             return;
         };
-        match config::source_of(&asc) {
-            Some(input) => self.start_convert(input, Some(asc)),
+        match sources::recall(&asc).filter(|s| s.input.is_file()) {
+            Some(s) => self.start_convert(s.input, Some(asc)),
             None => self.pick_file(ctx, Some(asc)),
         }
+    }
+
+    /// How to convert into the library file `again`: as it was made before,
+    /// as far as that is known.
+    fn options(&self, again: Option<&Path>) -> Options {
+        let cols = self.cols();
+        let Some(asc) = again else {
+            return Options::default().resized(cols);
+        };
+        if let Some(options) = sources::recall(asc).and_then(|s| s.options) {
+            return options.resized(cols);
+        }
+        let old = self.entries.iter().find(|e| e.path == asc);
+        let mut options = Options::default().resized(cols);
+        if let Some(h) = old.and_then(|e| e.header.as_ref()) {
+            options.charset = h.charset.clone();
+        }
+        options
+    }
+
+    /// Shows the selected file in the chosen letter size, if its original is
+    /// there to make a frame from.
+    fn try_size(&mut self) {
+        let cols = self.cols();
+        self.trying = self
+            .selected_entry()
+            .filter(|e| e.header.as_ref().is_some_and(|h| h.cols != cols))
+            .filter(|e| sources::recall(&e.path).is_some_and(|s| s.input.is_file()))
+            .map(|e| (e.path.clone(), cols));
+    }
+
+    /// Makes the frame that [`App::try_size`] asked for. One at a time: while
+    /// the slider moves, sizes in between are skipped.
+    fn poll_trial(&mut self) {
+        let selected = self.selected_entry().map(|e| &e.path);
+        if self.trying.as_ref().map(|t| &t.0) != selected {
+            self.trying = None;
+        }
+        match self.trial_job.as_ref().map(|rx| rx.try_recv()) {
+            None => {}
+            Some(Err(mpsc::TryRecvError::Empty)) => return,
+            Some(Ok(trial)) => {
+                self.trial_job = None;
+                self.trial = Some(trial);
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.trial_job = None;
+                self.trying = None;
+            }
+        }
+        let Some(size) = self.trying.clone() else {
+            self.trial = None;
+            return;
+        };
+        if self.trial.as_ref().is_some_and(|t| t.size == size) {
+            return;
+        }
+        let Some(source) = sources::recall(&size.0) else {
+            self.trying = None;
+            return;
+        };
+        let options = self.options(Some(&size.0));
+        let header = self.selected_entry().and_then(|e| e.header.as_ref());
+        let at = header.map_or(0.0, |h| library::thumb_frame(h) as f64 / h.fps());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            // The first part of the name is for two windows at once, the
+            // second because the preview tells files apart by their path.
+            static COUNT: AtomicU32 = AtomicU32::new(0);
+            let n = COUNT.fetch_add(1, Ordering::Relaxed);
+            let make = || -> Result<PathBuf> {
+                // A folder of its own keeps it out of the library.
+                let dir = config::data_dir()?.join("trial");
+                std::fs::create_dir_all(&dir)?;
+                let file = dir.join(format!("{}-{n}.asc", std::process::id()));
+                asciiwall_convert::convert_frame(&source.input, &file, &options, at)?;
+                Ok(file)
+            };
+            let file = make().ok();
+            let _ = tx.send(Trial { size, file });
+        });
+        self.trial_job = Some(rx);
+    }
+
+    /// The finished trial to show instead of the selected file.
+    fn trial_file(&self) -> Option<&Path> {
+        let trying = self.trying.as_ref()?;
+        let trial = self.trial.as_ref().filter(|t| t.size.0 == trying.0)?;
+        trial.file.as_deref()
     }
 
     /// Converts `input` into the library, or over its file `again`.
@@ -491,17 +607,7 @@ impl App {
         let frames = Arc::new(AtomicU32::new(0));
         let (tx, done) = mpsc::channel();
         let counter = frames.clone();
-        let mut opts = asciiwall_convert::Options {
-            cols: self.cols(),
-            ..Default::default()
-        };
-        let old = self
-            .entries
-            .iter()
-            .find(|e| Some(&e.path) == again.as_ref());
-        if let Some(h) = old.and_then(|e| e.header.as_ref()) {
-            opts.charset = h.charset.clone();
-        }
+        let opts = self.options(again.as_deref());
         let replaces = again.is_some();
         std::thread::spawn(move || {
             let result = (|| -> Result<PathBuf> {
@@ -518,7 +624,7 @@ impl App {
                     counter.store(n, Ordering::Relaxed)
                 })?;
                 // Without it "Convert again" just asks for the file.
-                let _ = config::remember_source(&output, &input);
+                let _ = sources::remember(&output, &input, &opts);
                 Ok(output)
             })();
             let _ = tx.send(result);
@@ -609,6 +715,7 @@ impl App {
                 // The preview may still show what the file was before.
                 self.preview = None;
                 self.preview_failed = None;
+                self.trying = None;
                 if self.wallpapers.files().any(|f| f == path) {
                     // Writing the config makes the desktop load the new file.
                     self.save_at = Some(now);
@@ -635,7 +742,9 @@ impl App {
 
     /// Keeps the preview renderer on the selected file.
     fn sync_preview(&mut self) {
-        let Some(path) = self.selected_entry().map(|e| e.path.clone()) else {
+        self.poll_trial();
+        let selected = self.selected_entry().map(|e| e.path.clone());
+        let Some(path) = self.trial_file().map(PathBuf::from).or(selected) else {
             self.preview = None;
             return;
         };
@@ -713,7 +822,7 @@ impl App {
         for at in timers.into_iter().flatten() {
             soon(at.saturating_duration_since(now));
         }
-        if self.job.is_some() {
+        if self.job.is_some() || self.trial_job.is_some() {
             soon(Duration::from_millis(100));
         }
         if let Some(t) = self.switch_at {
@@ -999,11 +1108,22 @@ mod tests {
         assert_eq!(Config::load().unwrap().cols, Some(240));
         let original = root.join("two.mp4");
         std::fs::write(&original, "").unwrap();
-        assert_eq!(config::source_of(&file("two")), None);
-        config::remember_source(&file("two"), &original).unwrap();
-        assert_eq!(config::source_of(&file("two")), Some(original.clone()));
+        assert_eq!(sources::recall(&file("two")), None);
+        let as_made = Options {
+            cols: 100,
+            rows: Some(20),
+            color_bits: 4,
+            ..Default::default()
+        };
+        sources::remember(&file("two"), &original, &as_made).unwrap();
+        assert_eq!(sources::recall(&file("two")).unwrap().input, original);
+        let again = robot.app.options(Some(&file("two")));
+        assert_eq!((again.cols, again.rows), (240, Some(48)));
+        assert_eq!(again.color_bits, 4);
+        // An original that is gone cannot be tried.
         std::fs::remove_file(&original).unwrap();
-        assert_eq!(config::source_of(&file("two")), None);
+        robot.app.try_size();
+        assert_eq!(robot.app.trying, None);
 
         // A playlist: two files take turns, the first one shows now.
         let playlist = || Config::load().unwrap().playlist;
@@ -1086,9 +1206,28 @@ mod tests {
             let picture = root.join("picture.ppm");
             let pixels = [200u8, 100, 50].repeat(64 * 36);
             std::fs::write(&picture, [b"P6 64 36 255\n", &pixels[..]].concat()).unwrap();
-            config::remember_source(&file("clip"), &picture).unwrap();
-            robot.app.cols = Some(240);
+            sources::remember(&file("clip"), &picture, &Options::default()).unwrap();
+            // Moving the slider shows one frame in that size first.
+            robot.app.cols = None;
             robot.settle();
+            robot.click("Letter size", 1);
+            assert_eq!(robot.app.trying, Some((file("clip"), 240)));
+            for _ in 0..200 {
+                if robot.app.trial_file().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                robot.settle();
+            }
+            let trial = robot.app.trial_file().unwrap().to_path_buf();
+            let tried = asciiwall_core::Reader::open(&trial).unwrap();
+            assert_eq!(tried.header().cols, 240);
+            assert_eq!(tried.header().frame_count, 1);
+            // Looking at another file ends it.
+            robot.click("two", 1);
+            assert_eq!(robot.app.trying, None);
+            assert!(!trial.exists());
+            robot.click("clip", 1);
             robot.click("Convert again", 1);
             for _ in 0..200 {
                 if robot.app.job.is_none() {

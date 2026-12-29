@@ -115,12 +115,17 @@ pub fn is_asc(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("asc"))
 }
 
+/// The frame that stands for a whole file.
+pub fn thumb_frame(header: &Header) -> u32 {
+    (header.frame_count / 4).min(THUMB_FRAME)
+}
+
 /// One pixel per cell of a frame a little way in, darkened by how much of
 /// the cell its glyph covers, roughly as the wallpaper looks.
 fn thumbnail(path: &Path) -> Result<egui::ColorImage> {
     let mut reader = Reader::open(path)?;
     let header = reader.header().clone();
-    let target = (header.frame_count / 4).min(THUMB_FRAME);
+    let target = thumb_frame(&header);
     while reader.position() <= target {
         if reader.next_frame()?.is_none() {
             break;

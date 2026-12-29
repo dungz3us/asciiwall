@@ -8,4 +8,7 @@ repository.workspace = true
 
 [dependencies]
 asciiwall-core.workspace = true
+asciiwall-config.workspace = true
 anyhow.workspace = true
+serde.workspace = true
+toml.workspace = true

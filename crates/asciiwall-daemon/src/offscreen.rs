@@ -68,6 +68,12 @@ impl Offscreen {
         }
     }
 
+    /// The size of the picture in characters.
+    pub fn cells(&self) -> (u16, u16) {
+        let h = self.player.header();
+        (h.cols, h.rows)
+    }
+
     /// Replays the effects from the start (e.g. the reveal).
     pub fn restart_effects(&mut self) {
         self.player.restart_effects(Instant::now());

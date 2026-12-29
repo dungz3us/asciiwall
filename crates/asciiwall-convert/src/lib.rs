@@ -6,6 +6,7 @@
 //! becomes a glyph picked by brightness, keeping the pixel's color. Dark and
 //! strongly colored sources are brightened first (see [`tone`]).
 
+pub mod sources;
 mod tone;
 
 use std::io::{ErrorKind, Read};
@@ -15,9 +16,11 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail, ensure};
 use asciiwall_core::{CELL_BYTES, DEFAULT_CHARSET, Header, Writer};
 
+use serde::{Deserialize, Serialize};
 use tone::{Histogram, Tone};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Options {
     /// Grid width in characters.
     pub cols: u16,
@@ -57,6 +60,19 @@ impl Default for Options {
             auto_brightness: true,
             max_seconds: None,
             level: 12,
+        }
+    }
+}
+
+impl Options {
+    /// The same conversion, `cols` characters wide.
+    pub fn resized(self, cols: u16) -> Self {
+        let scale = cols as f64 / self.cols.max(1) as f64;
+        let rows = |r| (r as f64 * scale).round().clamp(1.0, u16::MAX as f64) as u16;
+        Options {
+            cols,
+            rows: self.rows.map(rows),
+            ..self
         }
     }
 }
@@ -156,7 +172,15 @@ pub fn convert(
     opts: &Options,
     progress: impl FnMut(u32),
 ) -> Result<Header> {
-    write_whole(output, |part| convert_to(input, part, opts, progress))
+    write_whole(output, |part| convert_to(input, part, opts, None, progress))
+}
+
+/// Converts only the frame `at` seconds in, to see what [`convert`] would
+/// make of it: the brightness is still fitted to the whole clip.
+pub fn convert_frame(input: &Path, output: &Path, opts: &Options, at: f64) -> Result<Header> {
+    write_whole(output, |part| {
+        convert_to(input, part, opts, Some(at), |_| {})
+    })
 }
 
 /// Runs `write` on a path next to `output` and moves the file into place if
@@ -179,6 +203,7 @@ fn convert_to(
     input: &Path,
     output: &Path,
     opts: &Options,
+    only: Option<f64>,
     mut progress: impl FnMut(u32),
 ) -> Result<Header> {
     ensure!(opts.cols > 0, "cols must be positive");
@@ -213,7 +238,7 @@ fn convert_to(
     let (fps_num, fps_den) = ((fps * 1000.0).round() as u32, 1000u32);
 
     let mut filter = format!("scale={cols}:{rows}:flags=area");
-    if !src.still {
+    if !src.still && only.is_none() {
         filter = format!("fps={fps_num}/{fps_den},{filter}");
     }
 
@@ -224,9 +249,13 @@ fn convert_to(
     };
 
     let mut cmd = tool("ffmpeg");
-    cmd.args(["-v", "error", "-nostdin", "-i"]).arg(input);
+    cmd.args(["-v", "error", "-nostdin"]);
+    if let Some(at) = only.filter(|_| !src.still) {
+        cmd.args(["-ss", &at.to_string()]);
+    }
+    cmd.arg("-i").arg(input);
     cmd.args(["-an", "-sn", "-vf", &filter]);
-    if src.still {
+    if src.still || only.is_some() {
         cmd.args(["-frames:v", "1"]);
     } else if let Some(t) = opts.max_seconds {
         cmd.args(["-t", &t.to_string()]);
@@ -365,6 +394,20 @@ mod tests {
         assert_eq!(parse_rate("30/1"), Some(30.0));
         assert!((parse_rate("30000/1001").unwrap() - 29.97).abs() < 0.01);
         assert_eq!(parse_rate("0/0"), None);
+    }
+
+    #[test]
+    fn resizing_keeps_the_shape() {
+        let opts = Options {
+            cols: 200,
+            rows: Some(50),
+            fps: Some(12.0),
+            ..Default::default()
+        };
+        let small = opts.clone().resized(100);
+        assert_eq!((small.cols, small.rows), (100, Some(25)));
+        assert_eq!(small.resized(200), opts);
+        assert_eq!(Options::default().resized(300).rows, None);
     }
 
     #[test]

@@ -129,7 +129,8 @@ playlist" under Playlist puts the selected wallpaper in turns (numbered in the
 library), with how often they change and whether to shuffle. "Letter size"
 applies to files you add from then on; "Convert again" remakes the selected
 wallpaper in that size from its original, and asks where that is if it does
-not know.
+not know. While you move the slider,
+the preview shows one frame in that size.
 
 `asciiwall-tui` does the same in a terminal: browse your wallpapers with a
 live preview, set one with Enter, tune the style with the arrow keys, and
