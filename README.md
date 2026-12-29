@@ -1,23 +1,54 @@
+<div align="center">
+
+<img src="crates/asciiwall-cli/assets/asciiwall.svg" width="96" alt="">
+
 # asciiwall
 
-Ultra-light animated ASCII wallpapers. Feed it an image or a video; it turns
-every frame into colored characters once, then plays them back for almost no
-CPU.
+**Your videos and pictures as living ASCII wallpapers.**
 
-> Status: early. Works as a wallpaper on GNOME (Wayland), on compositors
-> with wlr layer-shell (Sway, Hyprland, KDE Plasma, river, labwc, ...) and
-> on macOS.
+[![CI](https://github.com/dungz3us/asciiwall/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/dungz3us/asciiwall/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/dungz3us/asciiwall?color=ff4f8b)](https://github.com/dungz3us/asciiwall/releases/latest)
+[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-39c5e0)](#install)
+[![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-ffc83d)](#license)
 
-## Install
+[Install](#install) · [Usage](#usage) · [Effects](#style) · [How it works](#how-it-works) · [Development](#development)
 
-On x86_64 Linux (any distro with glibc 2.35 or newer) and on Apple silicon
-Macs (macOS 11 or newer), no root needed:
+<img src="docs/images/demo.gif" width="860" alt="A neon sunset over a moving grid, drawn entirely in colored letters">
+
+</div>
+
+asciiwall turns every frame of a video or picture into colored characters
+once, then plays them back on your desktop for almost no CPU.
+
+- 🎞️ **Any video or picture:** whatever ffmpeg can read, in the letter size you like.
+- 🪶 **Light:** converted once and drawn by the GPU; it pauses behind windows and on battery.
+- ✨ **Effects:** rain, ripple, glitch, flicker, a glow that follows the mouse, a big clock, and a pulse to your music.
+- 🖥️ **Every screen its own:** a wallpaper per monitor, or a playlist that dissolves from one to the next.
+- 🎛️ **Your choice of controls:** a desktop app, a terminal UI and a command line.
+
+| Desktop | How it runs |
+|---|---|
+| GNOME 47–50 (Wayland) | a small Shell extension |
+| Sway, Hyprland, KDE Plasma, river, labwc, ... | wlr layer-shell |
+| macOS 11 or newer (Apple silicon) | a window at the desktop level |
+
+> Status: early, and moving fast.
+
+## Quick start
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/dungz3us/asciiwall/stable/install.sh | sh
+asciiwall set clip.mp4         # or a picture
 ```
 
-This downloads the latest release, checks its SHA-256 and runs
+On GNOME, log out and back in once after the first install. Converting
+needs `ffmpeg`; the details are below.
+
+## Install
+
+The installer above works on x86_64 Linux (any distro with glibc 2.35 or
+newer) and on Apple silicon Macs (macOS 11 or newer), and needs no root.
+It downloads the latest release, checks its SHA-256 and runs
 `asciiwall install`, which copies `asciiwall`, `asciiwall-tui` and
 `asciiwall-gui` to `~/.local/bin`, adds the app to the menu, and sets the
 wallpaper up for your desktop: the GNOME extension on GNOME (log out and in
@@ -37,7 +68,10 @@ build, `target/release/asciiwall install`.
 
 ## Usage
 
-### As a wallpaper (GNOME)
+### On your desktop
+
+<details>
+<summary><b>GNOME</b></summary>
 
 ```sh
 asciiwall gnome install        # done by `asciiwall install`; then log out and back in
@@ -57,7 +91,10 @@ background (`org.gnome.desktop.background picture-uri`, light and dark). It
 replaces whatever picture was set before; `asciiwall gnome lock-screen off`
 stops that (then pick a picture in Settings > Appearance).
 
-### As a wallpaper (Sway, Hyprland, KDE Plasma, ...)
+</details>
+
+<details>
+<summary><b>Sway, Hyprland, KDE Plasma, ...</b></summary>
 
 Start the daemon from your compositor's autostart; it puts a background
 layer on every output and follows outputs as they come and go:
@@ -70,7 +107,10 @@ asciiwall set clip.mp4         # the daemon picks it up within 2 seconds
 It restarts itself whenever the config file changes, and waits if no
 wallpaper is set yet.
 
-### As a wallpaper (macOS)
+</details>
+
+<details>
+<summary><b>macOS</b></summary>
 
 ```sh
 asciiwall install              # starts the wallpaper now and at every login
@@ -85,6 +125,8 @@ the config file or the screen layout changes, and logs to
 lock screen keeps showing that. Quit other live-wallpaper apps: they draw at
 the same level and may cover asciiwall. `asciiwall uninstall` removes the
 agent and the app.
+
+</details>
 
 ### A different wallpaper per screen
 
@@ -117,6 +159,10 @@ follows along. The desktop app and the terminal UI edit the playlist too.
 
 ### Desktop app and terminal UI
 
+<div align="center">
+<img src="docs/images/app.png" width="860" alt="The desktop app: a large preview, the library below it, and style, letter size and effects on the right">
+</div>
+
 `asciiwall-gui` is a desktop app: pick a wallpaper from the library strip
 (double-click or Enter sets it, the arrow keys browse), and tune the style and
 auto-pause on the right (saved as you go). To add a video or picture, click
@@ -129,8 +175,8 @@ playlist" under Playlist puts the selected wallpaper in turns (numbered in the
 library), with how often they change and whether to shuffle. "Letter size"
 applies to files you add from then on; "Convert again" remakes the selected
 wallpaper in that size from its original, and asks where that is if it does
-not know. While you move the slider,
-the preview shows one frame in that size.
+not know. While you move the slider, the preview shows one frame
+in that size.
 
 `asciiwall-tui` does the same in a terminal: browse your wallpapers with a
 live preview, set one with Enter, tune the style with the arrow keys, and
@@ -151,6 +197,12 @@ asciiwall style --bold-above 0.4   # bold letters for cells at least this bright
 asciiwall style --plain            # black background, regular letters, no effects
 asciiwall style --reset            # back to the defaults
 ```
+
+| Rain | Glitch |
+|:---:|:---:|
+| <img src="docs/images/rain.png" alt="Letters falling in columns over an aurora"> | <img src="docs/images/glitch.png" alt="Rows of a sunset shifted sideways in other colors"> |
+| **Mouse glow** | **Clock** |
+| <img src="docs/images/mouse.png" alt="Bright scrambled letters around the pointer"> | <img src="docs/images/clock.png" alt="The time in big letters over an aurora"> |
 
 Effects (all off by default; `--no-effects` turns them all off):
 
@@ -279,7 +331,8 @@ directly (`cargo build --release`, `cargo test`): the container cannot build
 macOS programs. `./dev` still works there for checking the Linux side; it
 builds into `target/linux`.
 
-### CI and releases
+<details>
+<summary><b>CI and releases</b></summary>
 
 GitHub Actions run `cargo fmt --check`, clippy (warnings are errors) and the
 tests on every push and pull request, in the same Docker image as `./dev`,
@@ -300,6 +353,8 @@ silicon Macs run on macOS 11 or newer. They are not notarized: if you
 download the macOS tarball with a browser, run
 `xattr -dr com.apple.quarantine` on the unpacked folder first (`install.sh`
 does not need this).
+
+</details>
 
 ## License
 
