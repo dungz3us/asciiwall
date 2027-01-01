@@ -3,7 +3,7 @@
 
 use std::sync::atomic::Ordering;
 
-use asciiwall_config::{Style, StyleConfig};
+use asciiwall_config::{FPS_LIMITS, OnBattery, Style, StyleConfig};
 use asciiwall_convert::{SIZES, nearest_size};
 use asciiwall_daemon::Layout as Cells;
 use eframe::egui::{
@@ -462,7 +462,7 @@ impl App {
         ui.add_space(22.0);
         section(ui, "Pause", |_| false);
         let p = self.pause.resolve();
-        let (mut covered, mut battery) = (p.covered, p.battery);
+        let mut covered = p.covered;
         changed |= card(ui, |ui| {
             let a = widgets::switch_row(
                 ui,
@@ -471,14 +471,48 @@ impl App {
                 "While windows hide every screen",
             );
             ui.add_space(6.0);
-            let b = widgets::switch_row(ui, &mut battery, "On battery", "Keeps the current frame");
             if a {
                 self.pause.covered = Some(covered);
             }
-            if b {
-                self.pause.battery = Some(battery);
+            let slow = match p.battery {
+                OnBattery::Slow(fps) => fps,
+                _ => OnBattery::SLOW_FPS,
+            };
+            ui.add(egui::Label::new("On battery").selectable(false))
+                .on_hover_text(format!(
+                    "Stop on the current frame, play at {slow} frames a second, or play as usual"
+                ));
+            ui.add_space(4.0);
+            let choices = [OnBattery::Pause, OnBattery::Slow(slow), OnBattery::Play];
+            let chosen = choices.iter().position(|c| *c == p.battery);
+            let names = ["Pause", "Slow down", "Keep playing"];
+            let b = widgets::segmented(ui, &names, chosen);
+            if let Some(i) = b {
+                self.pause.set_battery(Some(choices[i]));
             }
-            a || b
+            a || b.is_some()
+        });
+
+        ui.add_space(22.0);
+        section(ui, "Frames per second", |_| false);
+        changed |= card(ui, |ui| {
+            let text = "Fewer frames take less power. Videos keep their speed.";
+            let text = egui::RichText::new(text).color(theme::TEXT_DIM);
+            ui.add(egui::Label::new(text).selectable(false));
+            ui.add_space(6.0);
+            let limits = FPS_LIMITS.map(|n| n.to_string());
+            let names: Vec<&str> = std::iter::once("No limit")
+                .chain(limits.iter().map(String::as_str))
+                .collect();
+            let chosen = match self.max_fps {
+                None => Some(0),
+                Some(fps) => FPS_LIMITS.iter().position(|l| *l == fps).map(|i| i + 1),
+            };
+            let new = widgets::segmented(ui, &names, chosen);
+            if let Some(i) = new {
+                self.max_fps = i.checked_sub(1).map(|i| FPS_LIMITS[i]);
+            }
+            new.is_some()
         });
 
         if is_gnome() {

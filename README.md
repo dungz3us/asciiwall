@@ -231,6 +231,12 @@ The same flags work on `preview` and `snapshot` for a one-off try;
 `snapshot --at 2 --pointer 600,300` renders the effects as they look 2 s in
 with the mouse at that spot.
 
+### Saving power
+
+`asciiwall max-fps 15` draws at most 15 pictures a second, which is less work
+for the GPU; videos keep their speed and skip frames. `asciiwall max-fps off`
+lifts the limit. The desktop app and the TUI have the same setting.
+
 ### Auto-pause
 
 The wallpaper stops animating (and keeps its current frame, using no CPU)
@@ -239,6 +245,7 @@ It carries on from the same frame afterwards.
 
 ```sh
 asciiwall auto-pause                     # show the settings
+asciiwall auto-pause --battery slow      # play at 10 fps on battery (or give a number)
 asciiwall auto-pause --battery off       # keep playing on battery
 asciiwall auto-pause --covered off       # keep playing behind windows
 ```

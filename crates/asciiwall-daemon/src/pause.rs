@@ -1,4 +1,5 @@
-//! Auto-pause: decides when playback should stop, and tells the event loop.
+//! Auto-pause: decides when playback should stop or slow down, and tells the
+//! event loop.
 //!
 //! - **Covered**: whoever runs the daemon sends `SIGUSR1` when windows cover
 //!   every monitor and `SIGUSR2` when the wallpaper shows again (the GNOME
@@ -13,17 +14,35 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
-use asciiwall_config::Pause;
+use asciiwall_config::{OnBattery, Pause};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const BATTERY_POLL: Duration = Duration::from_secs(5);
 
-type Notify = Box<dyn Fn(bool) + Send + Sync>;
+/// How playback should go on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pace {
+    pub paused: bool,
+    /// Redraw at most this often, for now.
+    pub max_fps: Option<u16>,
+}
+
+fn pace(policy: Pause, covered: bool, battery: bool) -> Pace {
+    Pace {
+        paused: (policy.covered && covered) || (policy.battery == OnBattery::Pause && battery),
+        max_fps: match policy.battery {
+            OnBattery::Slow(fps) if battery => Some(fps),
+            _ => None,
+        },
+    }
+}
+
+type Notify = Box<dyn Fn(Pace) + Send + Sync>;
 
 struct Inner {
     policy: Pause,
-    /// (covered, on battery, paused)
-    state: Mutex<(bool, bool, bool)>,
+    /// (covered, on battery, what was decided)
+    state: Mutex<(bool, bool, Pace)>,
     notify: Notify,
 }
 
@@ -32,24 +51,25 @@ impl Inner {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (covered, battery, was) = &mut *s;
         f(covered, battery);
-        let paused = (self.policy.covered && *covered) || (self.policy.battery && *battery);
-        if paused != *was {
-            *was = paused;
+        let new = pace(self.policy, *covered, *battery);
+        if new != *was {
+            *was = new;
             let why = match (
                 self.policy.covered && *covered,
-                self.policy.battery && *battery,
+                self.policy.battery == OnBattery::Pause && *battery,
             ) {
                 (true, true) => "covered, on battery",
                 (true, false) => "covered",
-                (false, true) => "on battery",
-                (false, false) => "",
+                (false, _) => "on battery",
             };
-            if paused {
-                eprintln!("asciiwall: paused ({why})");
-            } else {
-                eprintln!("asciiwall: playing");
+            match new {
+                Pace { paused: true, .. } => eprintln!("asciiwall: paused ({why})"),
+                Pace {
+                    max_fps: Some(fps), ..
+                } => eprintln!("asciiwall: playing at up to {fps} fps (on battery)"),
+                _ => eprintln!("asciiwall: playing"),
             }
-            (self.notify)(paused);
+            (self.notify)(new);
         }
     }
 }
@@ -65,14 +85,14 @@ impl Handle {
     }
 }
 
-/// Starts watching; `notify(paused)` is called (from a background thread,
+/// Starts watching; `notify(pace)` is called (from a background thread,
 /// or from [`Handle::set_covered`]) whenever the decision changes. Call it
 /// before opening any window, so the signal handlers are in place before
 /// anyone can send a signal.
-pub fn watch(policy: Pause, notify: impl Fn(bool) + Send + Sync + 'static) -> Result<Handle> {
+pub fn watch(policy: Pause, notify: impl Fn(Pace) + Send + Sync + 'static) -> Result<Handle> {
     let inner = Arc::new(Inner {
         policy,
-        state: Mutex::new((false, false, false)),
+        state: Mutex::new((false, false, Pace::default())),
         notify: Box::new(notify),
     });
 
@@ -91,7 +111,7 @@ pub fn watch(policy: Pause, notify: impl Fn(bool) + Send + Sync + 'static) -> Re
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if policy.battery && on_battery().is_some() {
+    if policy.battery != OnBattery::Play && on_battery().is_some() {
         let inner = inner.clone();
         std::thread::Builder::new()
             .name("asciiwall-battery".into())
@@ -149,5 +169,32 @@ fn on_battery() -> Option<bool> {
         }
         let kind = IOPSGetProvidingPowerSourceType(&info)?;
         Some(kind.as_ref().to_string() == "Battery Power")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn battery_stops_slows_or_does_nothing() {
+        let on = |battery| {
+            let policy = Pause {
+                covered: true,
+                battery,
+            };
+            assert_eq!(pace(policy, false, false), Pace::default());
+            assert!(pace(policy, true, false).paused);
+            assert!(pace(policy, true, true).paused);
+            pace(policy, false, true)
+        };
+        assert!(on(OnBattery::Pause).paused);
+        let slow = Pace {
+            paused: false,
+            max_fps: Some(10),
+        };
+        assert_eq!(on(OnBattery::Slow(10)), slow);
+        assert_eq!(on(OnBattery::Play), Pace::default());
+        assert_eq!(pace(Pause::NEVER, true, true), Pace::default());
     }
 }

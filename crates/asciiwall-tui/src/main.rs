@@ -12,7 +12,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use asciiwall_config::{self as config, Config, PauseConfig, Style as WallStyle, StyleConfig};
+use asciiwall_config::{
+    self as config, Config, FPS_LIMITS, OnBattery, PauseConfig, Style as WallStyle, StyleConfig,
+};
 use asciiwall_convert::{Options, SIZES, nearest_size, sources, wanted_cols};
 use asciiwall_core::{CELL_BYTES, Header, Reader};
 use ratatui::buffer::Buffer;
@@ -126,17 +128,78 @@ const FIELDS: [Field; 11] = [
 ];
 const BOLD_FIELD: usize = 2;
 
-/// On/off rows under the style fields: the `[pause]` table.
-const TOGGLES: [&str; 2] = ["pause: covered", "pause: battery"];
+/// Rows under the style fields that step through a few choices.
+const CHOICES: [&str; 3] = ["when covered", "on battery", "max fps"];
 /// Rows in the Style panel.
-const ROWS: usize = FIELDS.len() + TOGGLES.len() + 1;
+const ROWS: usize = FIELDS.len() + CHOICES.len() + 1;
 /// The last row: the letter size of conversions.
 const SIZE_ROW: usize = ROWS - 1;
 
-fn toggle(c: &mut PauseConfig, i: usize) -> &mut Option<bool> {
-    match i {
-        0 => &mut c.covered,
-        _ => &mut c.battery,
+/// The settings behind [`CHOICES`].
+#[derive(Clone, Copy, Default)]
+struct Power {
+    pause: PauseConfig,
+    max_fps: Option<u16>,
+}
+
+impl Power {
+    /// The value of row `i`.
+    fn show(&self, i: usize) -> String {
+        let p = self.pause.resolve();
+        match i {
+            0 if p.covered => "pause".into(),
+            0 => "play".into(),
+            1 => match p.battery {
+                OnBattery::Pause => "pause".into(),
+                OnBattery::Slow(fps) => format!("{fps} fps"),
+                OnBattery::Play => "play".into(),
+            },
+            _ => self.max_fps.map_or("no limit".into(), |n| n.to_string()),
+        }
+    }
+
+    /// Whether row `i` differs from "not set".
+    fn custom(&self, i: usize) -> bool {
+        match i {
+            0 => self.pause.covered.is_some(),
+            1 => self.pause.battery.is_some() || self.pause.battery_fps.is_some(),
+            _ => self.max_fps.is_some(),
+        }
+    }
+
+    fn reset(&mut self, i: usize) {
+        match i {
+            0 => self.pause.covered = None,
+            1 => self.pause.set_battery(None),
+            _ => self.max_fps = None,
+        }
+    }
+
+    /// The next (or previous) choice of row `i`, around and around.
+    fn step(&mut self, i: usize, back: bool) {
+        let p = self.pause.resolve();
+        let turn = |at: usize, n: usize| (at + if back { n - 1 } else { 1 }) % n;
+        match i {
+            0 => self.pause.covered = Some(!p.covered),
+            1 => {
+                let slow = match p.battery {
+                    OnBattery::Slow(fps) => fps,
+                    _ => OnBattery::SLOW_FPS,
+                };
+                let all = [OnBattery::Pause, OnBattery::Slow(slow), OnBattery::Play];
+                let at = all.iter().position(|b| *b == p.battery).unwrap_or(0);
+                self.pause.set_battery(Some(all[turn(at, all.len())]));
+            }
+            _ => {
+                // 0 = no limit; a limit of its own counts as the next lower one.
+                let at = self.max_fps.map_or(0, |fps| {
+                    let i = FPS_LIMITS.iter().position(|l| *l <= fps);
+                    i.unwrap_or(FPS_LIMITS.len() - 1) + 1
+                });
+                let to = turn(at, FPS_LIMITS.len() + 1);
+                self.max_fps = to.checked_sub(1).map(|i| FPS_LIMITS[i]);
+            }
+        }
     }
 }
 
@@ -170,11 +233,6 @@ fn value(s: &WallStyle, i: usize) -> f32 {
         s.audio,
         s.clock,
     ][i]
-}
-
-fn toggle_value(c: &PauseConfig, i: usize) -> bool {
-    let p = c.resolve();
-    [p.covered, p.battery][i]
 }
 
 /// A wallpaper file on disk.
@@ -313,8 +371,8 @@ struct App {
     preview: Option<Preview>,
     /// The `[style]` table as saved, with the user's edits.
     style: StyleConfig,
-    /// The `[pause]` table, likewise.
-    pause: PauseConfig,
+    /// The `[pause]` table and `max_fps`, likewise.
+    power: Power,
     /// Width in characters of conversions; unset = the default.
     cols: Option<u16>,
     field: usize,
@@ -340,7 +398,10 @@ impl App {
             list: ListState::default(),
             preview: None,
             style: config.style,
-            pause: config.pause,
+            power: Power {
+                pause: config.pause,
+                max_fps: config.max_fps,
+            },
             cols: config.cols,
             field: 0,
             focus: Focus::Files,
@@ -550,10 +611,10 @@ impl App {
 
     fn style_key(&mut self, code: KeyCode) {
         let n = ROWS;
-        let toggle_row = self
+        let choice = self
             .field
             .checked_sub(FIELDS.len())
-            .filter(|t| *t < TOGGLES.len());
+            .filter(|t| *t < CHOICES.len());
         match code {
             KeyCode::Up | KeyCode::Char('k') => self.field = (self.field + n - 1) % n,
             KeyCode::Down | KeyCode::Char('j') => self.field = (self.field + 1) % n,
@@ -563,18 +624,18 @@ impl App {
             | KeyCode::Char('l')
             | KeyCode::Enter
             | KeyCode::Char(' ')
-                if let Some(t) = toggle_row =>
+                if let Some(t) = choice =>
             {
-                let on = toggle_value(&self.pause, t);
-                *toggle(&mut self.pause, t) = Some(!on);
+                let back = matches!(code, KeyCode::Left | KeyCode::Char('h'));
+                self.power.step(t, back);
                 self.save_at = Some(Instant::now() + SAVE_DELAY);
             }
             KeyCode::Left | KeyCode::Char('h') => self.nudge(-1.0),
             KeyCode::Right | KeyCode::Char('l') => self.nudge(1.0),
             KeyCode::Char('d') => {
-                match toggle_row {
+                match choice {
                     _ if self.field == SIZE_ROW => self.cols = None,
-                    Some(t) => *toggle(&mut self.pause, t) = None,
+                    Some(t) => self.power.reset(t),
                     None => *slot(&mut self.style, self.field) = None,
                 }
                 self.save_at = Some(Instant::now() + SAVE_DELAY);
@@ -612,7 +673,8 @@ impl App {
         }
         let mut config = Config::load()?;
         config.style = self.style;
-        config.pause = self.pause;
+        config.pause = self.power.pause;
+        config.max_fps = self.power.max_fps;
         config.cols = self.cols;
         config.save()
     }
@@ -885,29 +947,21 @@ impl App {
                 ])
             })
             .collect();
-        for (t, name) in TOGGLES.iter().enumerate() {
-            let on = toggle_value(&self.pause, t);
-            let mut copy = self.pause;
-            let custom = toggle(&mut copy, t).is_some();
+        for (t, name) in CHOICES.iter().enumerate() {
             let name_style = if focused && self.field == FIELDS.len() + t {
                 Style::new().add_modifier(Modifier::REVERSED)
             } else {
                 Style::new()
             };
-            let (text, color) = if on {
-                ("on", Color::Green)
+            let value_style = if self.power.custom(t) {
+                Style::new()
             } else {
-                ("off", Color::DarkGray)
-            };
-            let value_style = if custom {
-                Style::new().fg(color)
-            } else {
-                Style::new().fg(color).add_modifier(Modifier::DIM)
+                Style::new().fg(Color::DarkGray)
             };
             lines.push(Line::from(vec![
                 Span::styled(format!("{name:<15}"), name_style),
                 Span::raw("      "),
-                Span::styled(text, value_style),
+                Span::styled(self.power.show(t), value_style),
             ]));
         }
         let name_style = if focused && self.field == SIZE_ROW {
@@ -998,7 +1052,7 @@ impl App {
                     " ←→ size for conversions · a convert the wallpaper again · d default · Tab files · q quit"
                 }
                 Focus::Style if self.field >= FIELDS.len() => {
-                    " ↑↓ setting · ←→/Space toggle · d default · Tab files · q quit"
+                    " ↑↓ setting · ←→/Space change · d default · Tab files · q quit"
                 }
                 Focus::Style => {
                     " ↑↓ setting · ←→ adjust · d default · Tab files · c convert · q quit"
@@ -1046,14 +1100,30 @@ mod tests {
     }
 
     #[test]
-    fn toggles_flip_pause_settings() {
-        let mut c = PauseConfig::default();
-        for t in 0..TOGGLES.len() {
-            assert!(toggle_value(&c, t), "on by default");
-            *toggle(&mut c, t) = Some(false);
-            assert!(!toggle_value(&c, t));
+    fn choices_go_around_both_ways() {
+        let expected: [&[&str]; 3] = [
+            &["pause", "play"],
+            &["pause", "10 fps", "play"],
+            &["no limit", "30", "20", "15", "10"],
+        ];
+        for (i, names) in expected.iter().enumerate() {
+            let mut p = Power::default();
+            for name in names.iter().chain(&names[..1]) {
+                assert_eq!(p.show(i), *name);
+                p.step(i, false);
+            }
+            p.step(i, true);
+            p.step(i, true);
+            assert_eq!(p.show(i), names[names.len() - 1]);
+            p.reset(i);
+            assert!(!p.custom(i) && p.show(i) == names[0]);
         }
-        assert_eq!(c.resolve(), asciiwall_config::Pause::NEVER);
+        let mut p = Power {
+            max_fps: Some(24),
+            ..Default::default()
+        };
+        p.step(2, false);
+        assert_eq!(p.show(2), "15");
     }
 
     /// The one test that uses the config file, because it is found through

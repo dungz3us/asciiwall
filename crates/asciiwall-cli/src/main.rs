@@ -13,7 +13,7 @@ use asciiwall_core::{Header, Reader};
 use clap::builder::BoolishValueParser;
 use clap::{Args, Parser, Subcommand};
 
-use asciiwall_config::{self as config, Config, Pause, Style, StyleConfig, Wallpapers};
+use asciiwall_config::{self as config, Config, OnBattery, Pause, Style, StyleConfig, Wallpapers};
 use asciiwall_daemon::Screen;
 
 #[derive(Parser)]
@@ -76,9 +76,19 @@ enum Command {
         /// Pause while windows cover every monitor: on or off
         #[arg(long, value_parser = BoolishValueParser::new())]
         covered: Option<bool>,
-        /// Pause while running on battery: on or off
-        #[arg(long, value_parser = BoolishValueParser::new())]
-        battery: Option<bool>,
+        /// Pause while running on battery: on, off, slow (plays at 10 fps),
+        /// or the frames per second to play at
+        #[arg(long, value_parser = parse_battery)]
+        battery: Option<OnBattery>,
+    },
+    /// Draw at most this many pictures a second, to save power (saved;
+    /// applies immediately)
+    ///
+    /// Videos keep their speed and skip frames.
+    MaxFps {
+        /// A number, or "off" [default: show the setting]
+        #[arg(value_parser = parse_max_fps)]
+        limit: Option<FpsLimit>,
     },
     /// Play an .asc file in the terminal (q or Esc to quit)
     Play {
@@ -543,13 +553,31 @@ fn main() -> Result<()> {
             let mut config = Config::load()?;
             if covered.is_some() || battery.is_some() {
                 config.pause.covered = covered.or(config.pause.covered);
-                config.pause.battery = battery.or(config.pause.battery);
+                if battery.is_some() {
+                    config.pause.set_battery(battery);
+                }
                 config.save()?;
             }
             let p = config.pause.resolve();
             let on = |b: bool| if b { "on" } else { "off" };
             println!("pause when covered: {}", on(p.covered));
-            println!("pause on battery:   {}", on(p.battery));
+            let battery = match p.battery {
+                OnBattery::Pause => "on".into(),
+                OnBattery::Slow(fps) => format!("no, but at most {fps} fps"),
+                OnBattery::Play => "off".into(),
+            };
+            println!("pause on battery:   {battery}");
+        }
+        Command::MaxFps { limit } => {
+            let mut config = Config::load()?;
+            if let Some(FpsLimit(limit)) = limit {
+                config.max_fps = limit;
+                config.save()?;
+            }
+            match config.max_fps {
+                Some(fps) => println!("max fps: {fps}"),
+                None => println!("max fps: off"),
+            }
         }
         Command::Play { file, once, fps } => {
             let opts = asciiwall_term::PlayOptions {
@@ -563,6 +591,7 @@ fn main() -> Result<()> {
                 wallpapers: Wallpapers::everywhere(file),
                 mode: asciiwall_daemon::Mode::Preview,
                 fps,
+                max_fps: None,
                 style: style.resolve()?,
                 watch: None,
                 pause: Pause::NEVER,
@@ -635,6 +664,7 @@ fn main() -> Result<()> {
                 wallpapers: config.wallpapers,
                 mode,
                 fps: config.fps,
+                max_fps: config.max_fps,
                 style,
                 watch: standalone.then(config::config_path).transpose()?,
                 pause: config.pause.resolve(),
@@ -871,9 +901,48 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
+/// `None` = no limit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FpsLimit(Option<u16>);
+
+fn parse_max_fps(s: &str) -> Result<FpsLimit, String> {
+    match s.to_lowercase().as_str() {
+        "off" | "none" => Ok(FpsLimit(None)),
+        s => match s.parse() {
+            Ok(fps) if fps > 0 => Ok(FpsLimit(Some(fps))),
+            _ => Err("expected a whole number from 1, or \"off\"".into()),
+        },
+    }
+}
+
+fn parse_battery(s: &str) -> Result<OnBattery, String> {
+    match s.to_lowercase().as_str() {
+        // "1" and "0" have always meant on and off here.
+        "on" | "yes" | "y" | "true" | "t" | "1" => Ok(OnBattery::Pause),
+        "off" | "no" | "n" | "false" | "f" | "0" => Ok(OnBattery::Play),
+        "slow" => Ok(OnBattery::Slow(OnBattery::SLOW_FPS)),
+        s => s
+            .parse()
+            .map(OnBattery::Slow)
+            .map_err(|_| "expected on, off, slow or a number of frames per second".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_frame_rate_limits() {
+        assert_eq!(parse_max_fps("20"), Ok(FpsLimit(Some(20))));
+        assert_eq!(parse_max_fps("Off"), Ok(FpsLimit(None)));
+        assert!(parse_max_fps("0").is_err() && parse_max_fps("fast").is_err());
+        assert_eq!(parse_battery("on"), Ok(OnBattery::Pause));
+        assert_eq!(parse_battery("0"), Ok(OnBattery::Play));
+        assert_eq!(parse_battery("slow"), Ok(OnBattery::Slow(10)));
+        assert_eq!(parse_battery("15"), Ok(OnBattery::Slow(15)));
+        assert!(parse_battery("-3").is_err());
+    }
 
     #[test]
     fn parses_monitors() {

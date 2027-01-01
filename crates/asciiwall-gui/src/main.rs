@@ -259,6 +259,8 @@ struct App {
     target: Option<String>,
     style: StyleConfig,
     pause: PauseConfig,
+    /// Most redraws a second; unset = no limit.
+    max_fps: Option<u16>,
     lock_screen: Option<bool>,
     preview: Option<Preview>,
     /// The file the preview could not open, and why.
@@ -293,6 +295,7 @@ impl App {
             target: None,
             style: config.style,
             pause: config.pause,
+            max_fps: config.max_fps,
             lock_screen: config.lock_screen,
             cols: config.cols,
             trying: None,
@@ -351,10 +354,12 @@ impl App {
             self.update_showing();
             self.style = config.style;
             self.pause = config.pause;
+            self.max_fps = config.max_fps;
             self.lock_screen = config.lock_screen;
             self.cols = config.cols;
             if let Some(p) = self.preview.as_mut() {
                 p.renderer.set_style(self.style.resolve());
+                p.renderer.set_max_fps(self.max_fps);
             }
         }
         self.screens = asciiwall_daemon::screens().unwrap_or_default();
@@ -429,6 +434,7 @@ impl App {
         self.save_at = Some(Instant::now() + SAVE_DELAY);
         if let Some(p) = self.preview.as_mut() {
             p.renderer.set_style(self.style.resolve());
+            p.renderer.set_max_fps(self.max_fps);
         }
     }
 
@@ -440,6 +446,7 @@ impl App {
             let mut config = Config::load()?;
             config.style = self.style;
             config.pause = self.pause;
+            config.max_fps = self.max_fps;
             config.lock_screen = self.lock_screen;
             config.cols = self.cols;
             config.playlist = self.playlist.clone();
@@ -745,7 +752,8 @@ impl App {
             return; // up to date, or already failed on this file
         }
         match Offscreen::open(&path, self.style.resolve()) {
-            Ok(renderer) => {
+            Ok(mut renderer) => {
+                renderer.set_max_fps(self.max_fps);
                 self.preview = Some(Preview {
                     path,
                     renderer,
@@ -879,6 +887,7 @@ fn expand_home(text: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use asciiwall_config::OnBattery;
 
     #[test]
     fn fields_point_at_matching_slots() {
@@ -1078,16 +1087,23 @@ mod tests {
 
         // Style and pause, saved shortly after the change.
         robot.click("Plain", 1);
-        robot.click("On battery", 1);
+        robot.click("Slow down", 1);
+        robot.click("15", 1);
         robot.click("Ripple", 1); // the middle of its slider
         robot.app.save_now();
         let config = Config::load().unwrap();
         assert_eq!(config.style.background, Some(0.0));
         assert_eq!(config.style.ripple, Some(0.5));
-        assert_eq!(config.pause.battery, Some(false));
+        assert_eq!(config.pause.resolve().battery, OnBattery::Slow(10));
+        assert_eq!(config.max_fps, Some(15));
+        robot.click("No limit", 1);
+        robot.click("Keep playing", 1);
         robot.click("Reset all", 1);
         robot.app.save_now();
-        assert!(Config::load().unwrap().style.is_empty());
+        let config = Config::load().unwrap();
+        assert!(config.style.is_empty());
+        assert_eq!(config.max_fps, None);
+        assert_eq!(config.pause.resolve().battery, OnBattery::Play);
 
         // The letter size is for new conversions; files of another size can be
         // converted again.

@@ -149,6 +149,8 @@ pub struct Options {
     pub mode: Mode,
     /// Override the files' frame rate.
     pub fps: Option<f64>,
+    /// Redraw at most this often; videos skip frames.
+    pub max_fps: Option<u16>,
     pub style: Style,
     /// Restart the process when this file changes (desktop mode only).
     pub watch: Option<PathBuf>,

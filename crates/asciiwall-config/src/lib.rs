@@ -153,6 +153,10 @@ pub struct Config {
     /// Override the wallpaper's frame rate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fps: Option<f64>,
+    /// Draw at most this many pictures a second. Videos keep their speed and
+    /// skip frames. Unset = all of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_fps: Option<u16>,
     /// Look of the wallpaper; unset fields use [`Style::default`].
     #[serde(default, skip_serializing_if = "StyleConfig::is_empty")]
     pub style: StyleConfig,
@@ -250,20 +254,38 @@ fn mix(v: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Limits for `Config::max_fps` that the front-ends offer.
+pub const FPS_LIMITS: [u16; 4] = [30, 20, 15, 10];
+
+/// What the wallpaper does while the computer runs on battery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnBattery {
+    /// Keep showing the current frame.
+    Pause,
+    /// Play with at most this many pictures a second.
+    Slow(u16),
+    /// Play as usual.
+    Play,
+}
+
+impl OnBattery {
+    /// The limit to offer for [`OnBattery::Slow`].
+    pub const SLOW_FPS: u16 = 10;
+}
+
 /// When the wallpaper stops animating (it keeps showing its current frame).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pause {
     /// When windows cover every monitor.
     pub covered: bool,
-    /// When the computer runs on battery.
-    pub battery: bool,
+    pub battery: OnBattery,
 }
 
 impl Default for Pause {
     fn default() -> Self {
         Pause {
             covered: true,
-            battery: true,
+            battery: OnBattery::Pause,
         }
     }
 }
@@ -271,7 +293,7 @@ impl Default for Pause {
 impl Pause {
     pub const NEVER: Pause = Pause {
         covered: false,
-        battery: false,
+        battery: OnBattery::Play,
     };
 }
 
@@ -282,6 +304,10 @@ pub struct PauseConfig {
     pub covered: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub battery: Option<bool>,
+    /// Slow down to this many pictures a second on battery instead of
+    /// stopping. (Its own field, so older versions still read the file.)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery_fps: Option<u16>,
 }
 
 impl PauseConfig {
@@ -293,8 +319,23 @@ impl PauseConfig {
         let d = Pause::default();
         Pause {
             covered: self.covered.unwrap_or(d.covered),
-            battery: self.battery.unwrap_or(d.battery),
+            battery: match (self.battery, self.battery_fps) {
+                (Some(false), _) => OnBattery::Play,
+                (_, Some(fps)) => OnBattery::Slow(fps.max(1)),
+                (Some(true), None) => OnBattery::Pause,
+                (None, None) => d.battery,
+            },
         }
+    }
+
+    /// `None` goes back to the default.
+    pub fn set_battery(&mut self, to: Option<OnBattery>) {
+        (self.battery, self.battery_fps) = match to {
+            None => (None, None),
+            Some(OnBattery::Pause) => (Some(true), None),
+            Some(OnBattery::Slow(fps)) => (Some(true), Some(fps)),
+            Some(OnBattery::Play) => (Some(false), None),
+        };
     }
 }
 
@@ -505,6 +546,7 @@ mod tests {
         let c = Config {
             wallpapers: w.clone(),
             fps: Some(12.0),
+            max_fps: Some(15),
             style: StyleConfig::from_style(Style::PLAIN),
             pause: PauseConfig {
                 battery: Some(false),
@@ -518,7 +560,7 @@ mod tests {
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.wallpapers, w, "{text}");
         assert_eq!((back.fps, back.lock_screen), (Some(12.0), Some(true)));
-        assert_eq!(back.cols, Some(320));
+        assert_eq!((back.cols, back.max_fps), (Some(320), Some(15)));
         assert_eq!((back.style, back.pause), (c.style, c.pause));
 
         // The same as the default is no exception; "all" forgets them.
@@ -566,8 +608,17 @@ mod tests {
     fn pause_table() {
         let c: Config = toml::from_str("[pause]\nbattery = false\n").unwrap();
         let p = c.pause.resolve();
-        assert!(p.covered && !p.battery);
+        assert!(p.covered && p.battery == OnBattery::Play);
         assert!(toml::to_string_pretty(&c).unwrap().contains("[pause]"));
+
+        let mut p = PauseConfig::default();
+        for to in [OnBattery::Play, OnBattery::Slow(10), OnBattery::Pause] {
+            p.set_battery(Some(to));
+            let back: PauseConfig = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
+            assert_eq!(back.resolve().battery, to);
+        }
+        p.set_battery(None);
+        assert!(p.is_empty());
     }
 
     #[test]

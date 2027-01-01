@@ -68,6 +68,11 @@ impl Offscreen {
         }
     }
 
+    /// Limits how often the picture changes, like `Options::max_fps`.
+    pub fn set_max_fps(&mut self, fps: Option<u16>) {
+        self.player.set_max_fps(fps, Instant::now());
+    }
+
     /// The size of the picture in characters.
     pub fn cells(&self) -> (u16, u16) {
         let h = self.player.header();

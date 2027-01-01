@@ -16,13 +16,14 @@ use winit::window::{Window, WindowId};
 
 #[cfg(target_os = "macos")]
 use crate::macos::Desktop;
+use crate::pause::Pace;
 use crate::scene::{FADE_FRAME, Fade, Rotation, Scenes};
 use crate::{Gpu, Live, Mode, Options, TITLE_PREFIX, View};
 
 /// Sent to the event loop from outside of it.
 enum Wake {
     /// Auto-pause changed.
-    Paused(bool),
+    Pace(Pace),
     /// The pointer moved somewhere on the desktop.
     #[cfg(target_os = "macos")]
     Pointer,
@@ -31,7 +32,7 @@ enum Wake {
 }
 
 pub fn run(mut opts: Options) -> Result<()> {
-    let scenes = Scenes::new(opts.fps, opts.style);
+    let scenes = Scenes::new(opts.fps, opts.max_fps, opts.style);
     let playlist = std::mem::take(&mut opts.playlist);
     let rotation = (!playlist.is_empty() && !matches!(opts.mode, Mode::Preview))
         .then(|| Rotation::new(playlist, &mut opts.wallpapers));
@@ -58,8 +59,8 @@ pub fn run(mut opts: Options) -> Result<()> {
     let (mut desktop, mut pointer_watch) = (None, None);
     if !matches!(opts.mode, Mode::Preview) {
         let proxy = event_loop.create_proxy();
-        let _pause = crate::pause::watch(opts.pause, move |paused| {
-            let _ = proxy.send_event(Wake::Paused(paused));
+        let _pause = crate::pause::watch(opts.pause, move |pace| {
+            let _ = proxy.send_event(Wake::Pace(pace));
         })?;
         #[cfg(target_os = "macos")]
         if matches!(opts.mode, Mode::Desktop) {
@@ -372,9 +373,9 @@ impl ApplicationHandler<Wake> for App {
     fn user_event(&mut self, _el: &ActiveEventLoop, event: Wake) {
         match event {
             // Paused windows keep their last frame.
-            Wake::Paused(paused) => {
-                self.scenes.set_paused(paused, Instant::now());
-                if !paused {
+            Wake::Pace(pace) => {
+                self.scenes.set_pace(pace, Instant::now());
+                if !pace.paused {
                     for w in &self.windows {
                         w.window.request_redraw();
                     }

@@ -48,6 +48,7 @@ use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_surface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 
+use crate::pause::Pace;
 use crate::restart::{Watch, restart};
 use crate::scene::{FADE_FRAME, Fade, Rotation, Scenes};
 use crate::{Gpu, Live, Options, Screen, View, Wallpapers};
@@ -178,16 +179,16 @@ pub fn run(opts: Options) -> Result<()> {
             .map_err(|e| anyhow!("watching the sound level: {e}"))?;
     }
 
-    let (pause_tx, pause_rx) = channel::channel::<bool>();
-    let pause = crate::pause::watch(opts.pause, move |paused| {
-        let _ = pause_tx.send(paused);
+    let (pause_tx, pause_rx) = channel::channel::<Pace>();
+    let pause = crate::pause::watch(opts.pause, move |pace| {
+        let _ = pause_tx.send(pace);
     })?;
     event_loop
         .handle()
         .insert_source(pause_rx, |event, _, state: &mut State| {
-            if let ChannelEvent::Msg(paused) = event {
-                state.scenes.set_paused(paused, Instant::now());
-                if !paused {
+            if let ChannelEvent::Msg(pace) = event {
+                state.scenes.set_pace(pace, Instant::now());
+                if !pace.paused {
                     state.surfs.iter_mut().for_each(|s| s.dirty = true);
                 }
             }
@@ -201,7 +202,7 @@ pub fn run(opts: Options) -> Result<()> {
         surfs: Vec::new(),
         gpu: None,
         instance: None,
-        scenes: Scenes::new(opts.fps, opts.style),
+        scenes: Scenes::new(opts.fps, opts.max_fps, opts.style),
         wallpapers,
         rotation,
         registry: RegistryState::new(&globals),

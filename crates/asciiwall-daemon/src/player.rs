@@ -17,10 +17,14 @@ pub struct Player {
     header: Header,
     style: Style,
     frame_time: Duration,
+    /// Shortest time between two redraws of a video, if limited.
+    limit: Option<Duration>,
     effect_time: Duration,
     /// Video clock: timeline frame `shown` is on screen; frame 0 was at `start`.
     start: Instant,
     shown: u64,
+    /// With a `limit`: how many times it had passed at the last redraw.
+    slot: u64,
     /// Effects clock; unlike `start` it never jumps back.
     born: Instant,
     /// Effect redraws since `born` (still images only).
@@ -42,9 +46,11 @@ impl Player {
             header,
             style: style.clamped(),
             frame_time: Duration::from_secs_f64(1.0 / fps),
+            limit: None,
             effect_time: Duration::from_secs_f64(1.0 / EFFECT_FPS),
             start: now,
             shown: 0,
+            slot: 0,
             born: now,
             ticks: 0,
             paused_at: None,
@@ -64,6 +70,18 @@ impl Player {
         self.style = style.clamped();
         self.clock_due = None;
         self.update_clock(Instant::now());
+    }
+
+    /// Redraws at most `fps` times a second. A video keeps its speed and
+    /// skips frames.
+    pub fn set_max_fps(&mut self, fps: Option<u16>, now: Instant) {
+        let now = self.paused_at.unwrap_or(now);
+        let time = fps.map(|fps| Duration::from_secs_f64(1.0 / fps.max(1) as f64));
+        self.limit = time.filter(|t| *t > self.frame_time);
+        self.slot = self.limit.map_or(0, |t| periods(now - self.start, t));
+        let effect = Duration::from_secs_f64(1.0 / EFFECT_FPS);
+        self.effect_time = time.map_or(effect, |t| t.max(effect));
+        self.ticks = periods(now - self.born, self.effect_time);
     }
 
     /// Schedules the next clock redraw, if the clock is on.
@@ -91,7 +109,8 @@ impl Player {
         self.reader.rewind()?;
         self.reader.next_frame()?.context("file has no frames")?;
         let now = Instant::now();
-        (self.start, self.born, self.shown, self.ticks) = (now, now, 0, 0);
+        (self.start, self.born) = (now, now);
+        (self.shown, self.slot, self.ticks) = (0, 0, 0);
         if self.paused() {
             self.paused_at = Some(now);
         }
@@ -135,7 +154,11 @@ impl Player {
         if self.paused() {
             None
         } else if self.is_video() {
-            Some(self.start + self.frame_time.mul_f64((self.shown + 1) as f64))
+            let (time, n) = match self.limit {
+                Some(limit) => (limit, self.slot),
+                None => (self.frame_time, self.shown),
+            };
+            Some(self.start + time.mul_f64((n + 1) as f64))
         } else {
             let effects = self
                 .effects_running(now)
@@ -152,25 +175,20 @@ impl Player {
         }
         self.update_clock(now);
         if !self.is_video() {
-            self.ticks = (now.duration_since(self.born).as_secs_f64()
-                / self.effect_time.as_secs_f64()) as u64;
+            self.ticks = periods(now.duration_since(self.born), self.effect_time);
             return Ok(None);
         }
-        // The epsilon keeps a wake-up exactly at `next_due` from rounding
-        // down to the frame already shown.
-        let target = (now.duration_since(self.start).as_secs_f64() / self.frame_time.as_secs_f64()
-            + 1e-6) as u64;
-        let mut steps = target.saturating_sub(self.shown);
+        let elapsed = now.duration_since(self.start);
+        if let Some(limit) = self.limit {
+            self.slot = periods(elapsed, limit);
+        }
+        let target = periods(elapsed, self.frame_time);
+        // Whole rounds of the video change nothing (short clips with a low
+        // limit, or far behind after a suspend).
+        let steps = target.saturating_sub(self.shown) % self.header.frame_count as u64;
+        self.shown = self.shown.max(target);
         if steps == 0 {
             return Ok(None);
-        }
-        if steps > self.header.frame_count as u64 {
-            // Far behind (e.g. after suspend): restart the clock instead.
-            self.start = now;
-            self.shown = 0;
-            steps = 1;
-        } else {
-            self.shown = target;
         }
         for _ in 0..steps {
             if self.reader.next_frame()?.is_none() {
@@ -196,16 +214,21 @@ impl Player {
     }
 }
 
+/// How many whole `period`s fit in `time`. The epsilon keeps a wake-up exactly
+/// at the end of one from rounding down.
+fn periods(time: Duration, period: Duration) -> u64 {
+    (time.as_secs_f64() / period.as_secs_f64() + 1e-6) as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use asciiwall_core::{DEFAULT_CHARSET, Writer};
 
-    #[test]
-    fn pause_freezes_and_resumes_where_it_stopped() {
-        let dir = std::env::temp_dir().join(format!("asciiwall-player-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("t.asc");
+    /// Plays a file of `frames` frames at 10 fps; frame `i` is all `i`.
+    fn player(name: &str, frames: u8, style: Style) -> Player {
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("asciiwall-player-{name}-{pid}.asc"));
         let header = Header {
             cols: 1,
             rows: 1,
@@ -215,18 +238,68 @@ mod tests {
             charset: DEFAULT_CHARSET.into(),
         };
         let mut w = Writer::create(&path, header, 3).unwrap();
-        for i in 0..20u8 {
+        for i in 0..frames {
             w.push(&[i, i, i, i]).unwrap();
         }
         w.finish().unwrap();
+        let mut p = Player::open(&path, None, style).unwrap();
+        p.begin().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        p
+    }
 
+    /// Redraws whenever due until `end`: the frames shown, and how many
+    /// redraws there were.
+    fn play(p: &mut Player, end: Instant) -> (Vec<u8>, usize) {
+        let (mut shown, mut redraws) = (Vec::new(), 0);
+        while let Some(due) = p.next_due(end).filter(|due| *due <= end) {
+            shown.extend(p.advance(due).unwrap().map(|f| f[0]));
+            redraws += 1;
+            assert!(p.next_due(due).unwrap() > due, "moves on");
+        }
+        (shown, redraws)
+    }
+
+    #[test]
+    fn a_limit_skips_frames_but_keeps_the_speed() {
+        let sec = Duration::from_secs(1);
+        let mut p = player("limit", 20, Style::default());
+        let t0 = p.start;
+        p.set_max_fps(Some(5), t0);
+        assert_eq!(play(&mut p, t0 + sec), (vec![2, 4, 6, 8, 10], 5));
+        // Not a divisor of the frame rate: even steps of the newest frame.
+        p.set_max_fps(Some(4), t0 + sec);
+        assert_eq!(play(&mut p, t0 + 2 * sec), (vec![12, 15, 17, 0], 4));
+        // Above the video's own rate it does nothing.
+        p.set_max_fps(Some(30), t0 + 2 * sec);
+        assert_eq!(play(&mut p, t0 + 2 * sec + sec / 2).0, [1, 2, 3, 4, 5]);
+
+        // A clip shorter than the time between two redraws.
+        let mut p = player("short", 3, Style::default());
+        let t0 = p.start;
+        p.set_max_fps(Some(2), t0);
+        assert_eq!(play(&mut p, t0 + 2 * sec), (vec![2, 1, 0, 2], 4));
+
+        // Effects on a still image.
+        let style = Style {
+            rain: 1.0,
+            ..Style::default()
+        };
+        let mut p = player("still", 1, style);
+        let t0 = p.start;
+        assert_eq!(play(&mut p, t0 + sec).1, 30);
+        p.set_max_fps(Some(10), t0 + sec);
+        assert_eq!(play(&mut p, t0 + 2 * sec).1, 10);
+    }
+
+    #[test]
+    fn pause_freezes_and_resumes_where_it_stopped() {
         // A long reveal, so time() reports the raw effects clock.
         let style = Style {
             reveal: 60.0,
             ..Style::default()
         };
-        let mut p = Player::open(&path, None, style).unwrap();
-        p.begin().unwrap();
+        let mut p = player("pause", 20, style);
         let t0 = p.start;
         let sec = Duration::from_secs(1);
 
@@ -241,6 +314,5 @@ mod tests {
         p.set_paused(false, back);
         assert_eq!(p.next_due(back).unwrap(), back + sec / 10);
         assert_eq!(p.advance(back + sec / 10).unwrap().unwrap()[0], 6);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use asciiwall_config::Playlist;
 
+use crate::pause::Pace;
 use crate::player::Player;
 use crate::{Gpu, Grid, Style, Wallpapers};
 
@@ -19,15 +20,20 @@ pub struct Scene {
 pub struct Scenes {
     open: BTreeMap<PathBuf, Scene>,
     fps: Option<f64>,
+    max_fps: Option<u16>,
+    /// A further limit, for now (on battery).
+    slow: Option<u16>,
     style: Style,
     paused: bool,
 }
 
 impl Scenes {
-    pub fn new(fps: Option<f64>, style: Style) -> Self {
+    pub fn new(fps: Option<f64>, max_fps: Option<u16>, style: Style) -> Self {
         Scenes {
             open: BTreeMap::new(),
             fps,
+            max_fps,
+            slow: None,
             style: style.clamped(),
             paused: false,
         }
@@ -44,7 +50,9 @@ impl Scenes {
                 .with_context(|| format!("opening {}", file.display()))?;
             let grid = Grid::new(gpu, player.header());
             gpu.upload(&grid, player.begin()?);
-            player.set_paused(self.paused, Instant::now());
+            let now = Instant::now();
+            player.set_max_fps(self.limit(), now);
+            player.set_paused(self.paused, now);
             self.open.insert(file.into(), Scene { player, grid });
         }
         Ok(&self.open[file])
@@ -91,10 +99,16 @@ impl Scenes {
         Ok(())
     }
 
-    pub fn set_paused(&mut self, paused: bool, now: Instant) {
-        self.paused = paused;
+    fn limit(&self) -> Option<u16> {
+        self.max_fps.into_iter().chain(self.slow).min()
+    }
+
+    pub fn set_pace(&mut self, pace: Pace, now: Instant) {
+        (self.paused, self.slow) = (pace.paused, pace.max_fps);
+        let limit = self.limit();
         for scene in self.open.values_mut() {
-            scene.player.set_paused(paused, now);
+            scene.player.set_max_fps(limit, now);
+            scene.player.set_paused(pace.paused, now);
         }
     }
 }
