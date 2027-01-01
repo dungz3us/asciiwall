@@ -35,6 +35,8 @@ export default class AsciiwallExtension extends Extension {
         this._lowerQueued = false;
         this._coverQueued = false;
         this._covered = false;
+        // disable() may have dropped a pending restart.
+        this._restartId = 0;
 
         this._displaySignals = [
             global.display.connect('window-created', (_d, win) => this._onWindowCreated(win)),
